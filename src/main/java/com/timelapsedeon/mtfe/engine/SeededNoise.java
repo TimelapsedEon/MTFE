@@ -119,6 +119,7 @@ public final class SeededNoise {
             double b = stack(second,x*state.secondScale,y*state.secondScale,z*state.secondScale);
             return (a+b)*state.factor;
         }
+        public State state() { return state; }
         public Counters counters() {
             Counters c = new Counters(0,0);
             for (OctaveEvaluator o : first) c = c.plus(o.counters());

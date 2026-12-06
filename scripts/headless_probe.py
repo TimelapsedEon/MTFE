@@ -69,6 +69,7 @@ def main():
     parser.add_argument("--cache-ab", action="store_true")
     parser.add_argument("--cache-verify", action="store_true")
     parser.add_argument("--engine-shadow", action="store_true")
+    parser.add_argument("--opencl-shadow", action="store_true", help="Require FP64 OpenCL parity; software devices allowed for CI")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     mode = "c2me" if args.c2me else "tectonic"
@@ -97,7 +98,7 @@ def main():
         "max-tick-time=-1\nserver-ip=127.0.0.1\nserver-port=25565\n"
         "enable-query=false\nenable-rcon=false\n")
     if args.engine_shadow:
-        run_trial(work, mode, args.c2me, False, 0, True, engine=True)
+        run_trial(work, mode, args.c2me, False, 0, True, engine=True, opencl=args.opencl_shadow)
     elif args.cache_verify:
         reports = []
         for i, (enabled, shadow) in enumerate([(False, False), (True, False), (True, True), (False, False)], 1):
@@ -159,11 +160,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
            "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
+           "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
            "-Dmtfe.verifyCache=" + str(shadow).lower(), "-Dmtfe.engineShadow=" + str(engine).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
@@ -214,6 +216,11 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         if region["chunks"] != 16 or region["independent"] != 19600 or region["unique"] != 14161 or region["verified"] != region["roots"] * region["unique"] or not region["roots"] or region["mismatches"]:
             raise RuntimeError("Regional lattice parity gate failed")
         engine_report["region"] = region
+        if opencl:
+            cl = re.search(r"MTFE_OPENCL_RESULT states=(\d+) verified=(\d+) mismatches=(\d+)", content)
+            if not cl or int(cl[1]) != int(seeded_marker[1]) or int(cl[2]) != int(seeded_marker[2]) or int(cl[3]) != 0:
+                raise RuntimeError("OpenCL parity gate failed")
+            engine_report["opencl"] = dict(zip(("states","verified","mismatches"),map(int,cl.groups())))
         engine_report["seeded_noise"] = dict(zip(("states","verified","mismatches","axis_hits","axis_preparations"),map(int,seeded_marker.groups())))
         if engine_report["roots"] != 15 or not engine_report["verified"] or engine_report["errors"] or engine_report["mismatches"]:
             raise RuntimeError("Engine shadow gate failed")

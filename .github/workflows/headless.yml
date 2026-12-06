@@ -22,12 +22,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: Compile and test
         run: ./gradlew build
+      - name: Install software OpenCL conformance device
+        if: matrix.gate == 'engine-shadow'
+        run: sudo apt-get update && sudo apt-get install -y pocl-opencl-icd
       - name: Run isolated production server
         run: |
+          extra=""
+          if [ "${{ matrix.gate }}" = engine-shadow ]; then extra="--opencl-shadow"; fi
           if [ "${{ matrix.mode }}" = c2me ]; then
-            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} --c2me
+            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} --c2me $extra
           else
-            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }}
+            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} $extra
           fi
       - name: Upload probe evidence
         if: always()

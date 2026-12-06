@@ -60,6 +60,7 @@ public final class RuntimeGraphProbe {
                 for (int y : new int[]{-64, -1, 0, 63, 319}) points.add(new FieldPlan.Point(x, y, z));
         points.addAll(List.copyOf(points));
         probe.verifySeededNoise();
+        if(Boolean.getBoolean("mtfe.openclShadow")) probe.verifyOpenCl();
         var eligible = probe.nodes.entrySet().stream().filter(e -> e.getValue().isPresent()).toList();
         long verified = 0, mismatches = 0, hits = 0, evaluations = 0, leafCalls = 0;
         for (int offset = 0; offset < eligible.size(); offset += 8) {
@@ -203,6 +204,33 @@ public final class RuntimeGraphProbe {
         MTFE.LOGGER.info("MTFE_SEEDED_NOISE_RESULT states={} verified={} mismatches={} axisHits={} axisPreparations={}",
                 seeded.size(), verified, mismatches, hits, preparations);
         if (verified == 0 || mismatches != 0 || hits == 0) throw new IllegalStateException("Seeded noise parity gate failed");
+    }
+    private void verifyOpenCl() {
+        var opened=OpenClNoiseBackend.open(Boolean.getBoolean("mtfe.openclAllowCpu"));
+        if(opened.isEmpty()) throw new IllegalStateException("Requested OpenCL conformance device unavailable");
+        long verified=0,mismatches=0;
+        try(var backend=opened.orElseThrow()) {
+            MTFE.LOGGER.info("MTFE_OPENCL_DEVICE {}",backend.deviceName());
+            for(var entry:seeded.entrySet()) {
+                var random=new SplittableRandom(0x4d544645L);
+                double[] coords=new double[2048*3];
+                for(int i=0;i<2048;i++) {
+                    coords[i*3]=i<1536?(i/128)*4.0-24:random.nextDouble(-30000000,30000000);
+                    coords[i*3+1]=i<1536?(i%32)*8.0-64:random.nextDouble(-1024,1024);
+                    coords[i*3+2]=i<1536?((i/32)%4)*4.0:random.nextDouble(-30000000,30000000);
+                }
+                double[] actual=backend.evaluate(entry.getValue().state(),coords);
+                for(int i=0;i<actual.length;i++) {
+                    double expected=entry.getKey().getValue(coords[i*3],coords[i*3+1],coords[i*3+2]);
+                    if(Double.doubleToRawLongBits(expected)!=Double.doubleToRawLongBits(actual[i])) {
+                        if(mismatches++<10) MTFE.LOGGER.error("MTFE_OPENCL_MISMATCH expected={} actual={}",expected,actual[i]);
+                    }
+                    verified++;
+                }
+            }
+        }
+        MTFE.LOGGER.info("MTFE_OPENCL_RESULT states={} verified={} mismatches={}",seeded.size(),verified,mismatches);
+        if(verified==0 || mismatches!=0) throw new IllegalStateException("OpenCL noise parity gate failed");
     }
     private static FieldPlan.Leaf nativeLeaf(DensityFunction f, int axes) {
         return new FieldPlan.Leaf(f.getClass().getName(), axes,
