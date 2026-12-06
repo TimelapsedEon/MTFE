@@ -61,7 +61,9 @@ public final class RegionalLattice {
     }
     public record Result(double[][] fields,FieldPlan.Stats stats) {}
     /** Bounded batch dispatch; unique sample slots are never evaluated twice per root. */
-    public Result evaluate(List<FieldPlan.Node> roots) {
+    public Result evaluate(List<FieldPlan.Node> roots) { return evaluate(roots,FieldPlan::evaluate); }
+    public Result evaluate(List<FieldPlan.Node> roots,java.util.function.BiFunction<List<FieldPlan.Node>,List<FieldPlan.Point>,FieldPlan.Result> executor) {
+        Objects.requireNonNull(executor);
         Objects.requireNonNull(roots);
         if(roots.isEmpty() || roots.size()>16 || (long)roots.size()*pointCount()>1_048_576)
             throw new IllegalArgumentException("Field output exceeds budget");
@@ -71,7 +73,7 @@ public final class RegionalLattice {
             int n=Math.min(FieldPlan.MAX_BATCH,pointCount()-offset);
             List<FieldPlan.Point> batch=new ArrayList<>(n);
             for(int i=0;i<n;i++) batch.add(point(offset+i));
-            var result=FieldPlan.evaluate(roots,batch);
+            var result=executor.apply(roots,batch);
             for(int i=0;i<roots.size();i++) System.arraycopy(result.values()[i],0,fields[i],offset,n);
             hits+=result.stats().hits(); evaluations+=result.stats().evaluations(); leafCalls+=result.stats().nativeLeafCalls();
         }

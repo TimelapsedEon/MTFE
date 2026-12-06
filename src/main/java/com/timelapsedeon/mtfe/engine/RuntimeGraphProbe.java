@@ -110,6 +110,36 @@ public final class RuntimeGraphProbe {
             chunks.size(),region.independentPoints(),region.pointCount(),supported.size(),verified,mismatches,result.stats().nativeLeafCalls());
         if(verified==0 || mismatches!=0 || region.pointCount()>=region.independentPoints())
             throw new IllegalStateException("Regional lattice shadow gate failed");
+        verifyBatched(region,supported.stream().map(f->nodes.get(f).orElseThrow()).toList(),result);
+    }
+
+    private static void verifyBatched(RegionalLattice region,List<FieldPlan.Node> roots,RegionalLattice.Result reference) {
+        var cpu=new FieldBatchExecutor(null,512);
+        var cpuResult=region.evaluate(roots,cpu::evaluate);
+        long cpuMismatch=compare(reference,cpuResult);
+        long gpuMismatch=0,gpuVerified=0,dispatches=0,gpuSamples=0,failures=0;
+        if(Boolean.getBoolean("mtfe.openclShadow")) {
+            try(var device=OpenClNoiseBackend.open(Boolean.getBoolean("mtfe.openclAllowCpu")).orElseThrow()) {
+                var hybrid=new FieldBatchExecutor(device,512);
+                var result=region.evaluate(roots,hybrid::evaluate);
+                gpuMismatch=compare(reference,result);
+                gpuVerified=(long)roots.size()*region.pointCount();
+                var stats=hybrid.counters();
+                dispatches=stats.gpuDispatches();gpuSamples=stats.gpuSamples();failures=stats.gpuFailures();
+            }
+            if(dispatches==0 || gpuSamples==0 || failures!=0 || gpuMismatch!=0)
+                throw new IllegalStateException("Hybrid regional parity gate failed");
+        }
+        long cpuVerified=(long)roots.size()*region.pointCount();
+        MTFE.LOGGER.info("MTFE_BATCH_RESULT cpuVerified={} cpuMismatches={} gpuVerified={} gpuMismatches={} gpuDispatches={} gpuSamples={} gpuFailures={} splits={}",
+                cpuVerified,cpuMismatch,gpuVerified,gpuMismatch,dispatches,gpuSamples,failures,cpu.counters().splits());
+        if(cpuMismatch!=0) throw new IllegalStateException("Batched JVM regional parity gate failed");
+    }
+    private static long compare(RegionalLattice.Result a,RegionalLattice.Result b) {
+        long mismatch=0;
+        for(int i=0;i<a.fields().length;i++) for(int j=0;j<a.fields()[i].length;j++)
+            if(Double.doubleToRawLongBits(a.fields()[i][j])!=Double.doubleToRawLongBits(b.fields()[i][j])) mismatch++;
+        return mismatch;
     }
 
     private Optional<FieldPlan.Node> lower(DensityFunction function) {

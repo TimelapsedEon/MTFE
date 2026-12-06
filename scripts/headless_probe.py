@@ -251,6 +251,15 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         if region["chunks"] != 16 or region["independent"] != 19600 or region["unique"] != 14161 or region["verified"] != region["roots"] * region["unique"] or not region["roots"] or region["mismatches"]:
             raise RuntimeError("Regional lattice parity gate failed")
         engine_report["region"] = region
+        batch = re.search(r"MTFE_BATCH_RESULT cpuVerified=(\d+) cpuMismatches=(\d+) gpuVerified=(\d+) gpuMismatches=(\d+) gpuDispatches=(\d+) gpuSamples=(\d+) gpuFailures=(\d+) splits=(\d+)",content)
+        if not batch:
+            raise RuntimeError("Missing demand-batched execution evidence")
+        batch_report = dict(zip(("cpu_verified","cpu_mismatches","gpu_verified","gpu_mismatches","gpu_dispatches","gpu_samples","gpu_failures","splits"),map(int,batch.groups())))
+        if batch_report["cpu_verified"] != region["verified"] or batch_report["cpu_mismatches"]:
+            raise RuntimeError("Batched JVM gate failed")
+        if opencl and (batch_report["gpu_verified"] != region["verified"] or batch_report["gpu_mismatches"] or not batch_report["gpu_dispatches"] or not batch_report["gpu_samples"] or batch_report["gpu_failures"]):
+            raise RuntimeError("Hybrid regional gate failed")
+        engine_report["batch"] = batch_report
         if opencl:
             cl = re.search(r"MTFE_OPENCL_RESULT states=(\d+) verified=(\d+) mismatches=(\d+)", content)
             if not cl or int(cl[1]) != int(seeded_marker[1]) or int(cl[2]) != int(seeded_marker[2]) or int(cl[3]) != 0:
