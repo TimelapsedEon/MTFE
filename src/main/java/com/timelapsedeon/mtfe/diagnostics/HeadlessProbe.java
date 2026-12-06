@@ -1,6 +1,7 @@
 package com.timelapsedeon.mtfe.diagnostics;
 
 import com.timelapsedeon.mtfe.MTFE;
+import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.core.registries.Registries;
@@ -27,8 +28,10 @@ public final class HeadlessProbe {
             try (Recording recording = new Recording()) {
                 recording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(2)).withStackTrace();
                 recording.setName("MTFE generation sample");
-                recording.start();
+                boolean profile = !Boolean.getBoolean("mtfe.abTrial");
+                if (profile) recording.start();
                 NoiseTiming.reset();
+                NoiseMemoization.reset();
                 long start = System.nanoTime();
                 int chunks = 0;
                 for (int z = 65; z < 73; z++) {
@@ -38,10 +41,14 @@ public final class HeadlessProbe {
                     }
                 }
                 long elapsed = System.nanoTime() - start;
-                recording.stop();
-                recording.dump(Path.of("mtfe-probe.jfr"));
+                if (profile) {
+                    recording.stop();
+                    recording.dump(Path.of("mtfe-probe.jfr"));
+                }
                 MTFE.LOGGER.info("MTFE_HEADLESS_RESULT requestedChunks={} elapsedMs={} {}", chunks, elapsed / 1_000_000.0, NoiseTiming.report());
                 MTFE.LOGGER.info("MTFE_HEADLESS_COORDS {}", NoiseTiming.coordinateReport());
+                MTFE.LOGGER.info("MTFE_NOISE_CACHE enabled={} {}", NoiseMemoization.ENABLED, NoiseMemoization.report());
+                MTFE.LOGGER.info("MTFE_TERRAIN_HASH {}", TerrainFingerprint.hash(level, 65, 73));
             }
         } catch (Exception e) {
             MTFE.LOGGER.error("MTFE_HEADLESS_ERROR", e);

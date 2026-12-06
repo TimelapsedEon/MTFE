@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import re
+import statistics
 import shutil
 import subprocess
 from collections import Counter
@@ -65,6 +66,7 @@ def profile_summary(work):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--c2me", action="store_true")
+    parser.add_argument("--cache-ab", action="store_true")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     mode = "c2me" if args.c2me else "tectonic"
@@ -92,10 +94,39 @@ def main():
         "level-seed=39172641\nlevel-name=probe-world\nview-distance=3\nsimulation-distance=3\n"
         "max-tick-time=-1\nserver-ip=127.0.0.1\nserver-port=25565\n"
         "enable-query=false\nenable-rcon=false\n")
+    if args.cache_ab:
+        reports = []
+        for i, enabled in enumerate([False, True, True, False], 1):
+            # New JVM and world for each trial. No changes to mod configuration.
+            world = work / "probe-world"
+            if world.exists():
+                shutil.rmtree(world)
+            reports.append(run_trial(work, mode, args.c2me, enabled, i, True))
+        baseline = [r for r in reports if not r["cache_enabled"]]
+        cached = [r for r in reports if r["cache_enabled"]]
+        hashes = {r["terrain_sha256"] for r in reports}
+        base_ms = statistics.median(r["elapsed_ms"] for r in baseline)
+        cache_ms = statistics.median(r["elapsed_ms"] for r in cached)
+        summary = {"mode": mode, "trials": reports, "terrain_equal": len(hashes) == 1,
+                   "baseline_median_ms": base_ms, "cache_median_ms": cache_ms,
+                   "wall_improvement_pct": 100 * (base_ms - cache_ms) / base_ms,
+                   "baseline_noise_mean_ms": statistics.median(r["mean_noise_ms"] for r in baseline),
+                   "cached_noise_mean_ms": statistics.median(r["mean_noise_ms"] for r in cached),
+                   "cache_hits": sum(r["cache_hits"] for r in cached),
+                   "cache_misses": sum(r["cache_misses"] for r in cached)}
+        (work / "ab-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print("MTFE_AB_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "trials"}), flush=True)
+        if not summary["terrain_equal"]:
+            raise RuntimeError("Terrain fingerprint mismatch; experimental cache rejected")
+    else:
+        run_trial(work, mode, args.c2me, False, 0, False)
+
+def run_trial(work, mode, c2me, enabled, trial, ab):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
-           "-Dmtfe.headlessProbe=true", "@" + str(argsfile.relative_to(work)), "nogui"]
-    logpath = work / "console.log"
+           "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
+           "-Dmtfe.abTrial=" + str(ab).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
+    logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
         with logpath.open("w") as log:
             result = subprocess.run(cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=360)
@@ -111,17 +142,27 @@ def main():
     if not coords:
         raise RuntimeError("Coordinate probe did not report")
     unique, repeated, max_per, overflow = map(int, coords.groups())
-    profile = profile_summary(work)
+    profile = None if ab else profile_summary(work)
+    cache = re.search(r"MTFE_NOISE_CACHE enabled=(true|false) hits=(\d+) misses=(\d+)", content)
+    terrain = re.search(r"MTFE_TERRAIN_HASH ([0-9a-f]{64})", content)
+    if not cache or not terrain or (cache[1] == "true") != enabled:
+        raise RuntimeError("Missing cache or terrain evidence")
+    hits, misses = map(int, cache.groups()[1:])
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
     report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
-              "jfr": profile, "note": "Single sequential profiled smoke probe; not a controlled speed comparison. JFR sample counts are not call counts."}
-    (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+              "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
+              "terrain_sha256": terrain[1],
+              "note": "Sequential generation; pilot trial, not a full benchmark."}
+    (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
     if int(chunks) != 64 or int(fills) == 0:
         raise RuntimeError("Expected 64 completed chunk requests and nonzero noise timing")
-    if overflow or unique + repeated != int(fills) or profile["total_samples"] == 0:
+    if overflow or unique + repeated != int(fills) or (profile is not None and profile["total_samples"] == 0):
         raise RuntimeError("Incomplete coordinate or sampling evidence")
+    if not enabled and (hits or misses):
+        raise RuntimeError("Cache activity while disabled")
+    return report
 
 if __name__ == "__main__":
     main()

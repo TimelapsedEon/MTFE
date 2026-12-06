@@ -2,9 +2,9 @@
 
 Experimental NeoForge 1.21.1 add-on for Tectonic. Objective: lower generation cost without changing terrain, biome placement, seeds or existing settings.
 
-## v0.0.1 — diagnostic foundation
+## v0.0.2 — experimental noise memoization
 
-No terrain optimization is implemented or claimed. Requires Tectonic 3.x; headless compatibility verified for Tectonic 3.0.28, Lithostitched 1.8.1 and optional C2ME 0.4.0-alpha.0.124 on NeoForge 21.1.267. No client-only classes or new content.
+An experimental exact NormalNoise result cache is implemented, disabled by default; no speedup is claimed. Requires Tectonic 3.x; headless compatibility verified for Tectonic 3.0.28, Lithostitched 1.8.1 and optional C2ME 0.4.0-alpha.0.124 on NeoForge 21.1.267. No client-only classes or new content.
 
 - Launch with JVM argument `-Dmtfe.timing=true` to record synchronous `NoiseBasedChunkGenerator.doFill` durations; off by default.
 - Launch with `-Dmtfe.audit=true` to log the density resource census after the server starts; off by default.
@@ -16,6 +16,12 @@ No terrain optimization is implemented or claimed. Requires Tectonic 3.x; headle
 ## Build
 
 Java 21; `./gradlew build` (Windows: `gradlew.bat build`). The existing GitHub Actions workflow builds/tests and uploads JARs. Supply Tectonic and its dependencies in a real test instance. No Tectonic Java classes are linked at compile time.
+
+## Experimental cache
+
+`-Dmtfe.noiseCache=true` enables a 4096-slot per-thread direct-mapped cache during synchronous noise fills. It uses noise instance identity and exact raw double coordinates; collisions miss. Scope data is cleared at each completed fill. An exceptional fill can leave its scope active until the next fill; this is an experimental diagnostic build, not a recommended production setting. No coordinates or values are approximated. C2ME paths bypassing NormalNoise are not cached.
+
+The CI pilot runs baseline/cache/cache/baseline on the same runner for each mod configuration, fresh JVM/world per trial, with JFR disabled. It checks SHA-256 hashes of all block states and biome keys in 64 requested chunks; structures, entities and block entity NBT are not compared. Two trials per mode and one seed do not establish a production speedup. The cache remains off by default regardless of pilot result.
 
 ## Automated headless diagnostics
 
