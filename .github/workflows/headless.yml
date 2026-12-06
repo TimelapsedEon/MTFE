@@ -16,6 +16,8 @@ jobs:
         include:
           - mode: pack
             gate: broker-live
+          - mode: vanilla
+            gate: broker-live
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v5
@@ -34,6 +36,8 @@ jobs:
           if [ "${{ matrix.gate }}" = engine-shadow ]; then extra="--opencl-shadow"; fi
           if [ "${{ matrix.mode }}" = pack ]; then
             python3 scripts/headless_probe.py --accept-eula --broker-live --c2me --pack-stack
+          elif [ "${{ matrix.mode }}" = vanilla ]; then
+            python3 scripts/headless_probe.py --accept-eula --broker-live --vanilla
           elif [ "${{ matrix.mode }}" = c2me ]; then
             python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} --c2me $extra
           else

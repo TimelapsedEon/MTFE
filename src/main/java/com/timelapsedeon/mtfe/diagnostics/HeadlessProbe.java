@@ -38,6 +38,7 @@ public final class HeadlessProbe {
                 com.timelapsedeon.mtfe.engine.SeededLive.reset();
                 com.timelapsedeon.mtfe.engine.SliceLive.arm(level);
                 if(com.timelapsedeon.mtfe.engine.TerrainFieldBroker.active())com.timelapsedeon.mtfe.engine.TerrainFieldBroker.start();
+                long cpuStart=ProcessHandle.current().info().totalCpuDuration().orElse(Duration.ZERO).toNanos();
                 long start = System.nanoTime();
                 int chunks = 0;
                 for (int z = 65; z < 73; z++) {
@@ -47,6 +48,8 @@ public final class HeadlessProbe {
                     }
                 }
                 long elapsed = System.nanoTime() - start;
+                long cpuEnd=ProcessHandle.current().info().totalCpuDuration().orElse(Duration.ZERO).toNanos();
+                MTFE.LOGGER.info("MTFE_PROCESS_CPU elapsedMs={}",cpuStart>0&&cpuEnd>=cpuStart?(cpuEnd-cpuStart)/1e6:-1.0);
                 if (profile) {
                     recording.stop();
                     recording.dump(Path.of("mtfe-probe.jfr"));

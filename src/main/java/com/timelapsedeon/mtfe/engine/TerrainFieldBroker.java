@@ -17,7 +17,7 @@ public final class TerrainFieldBroker {
     public enum Mode { OFF, SHADOW, ON }
     public enum Consumer { CHUNK, BASE_HEIGHT, STREAMS, SEEDGEN }
     private static final int LOCAL_SLOTS=8192, MAX_WORKERS=32, STRIPES=16, SHARED_SLOTS=2048;
-    private static final ThreadLocal<WeakReference<Worker>> LOCAL=new ThreadLocal<>();
+    private static final ThreadLocal<Admission> LOCAL=new ThreadLocal<>();
     private static final ThreadLocal<Consumer> SCOPE=new ThreadLocal<>();
     private static volatile Session current;
     private static volatile boolean streamsPresent,seedgenPresent;
@@ -41,11 +41,11 @@ public final class TerrainFieldBroker {
     }
     private static final class Stats {
         final LongAdder requests=new LongAdder(),localHits=new LongAdder(),sharedHits=new LongAdder(),
-            crossHits=new LongAdder(),nativeCalls=new LongAdder(),verified=new LongAdder(),mismatches=new LongAdder(),
+            crossHits=new LongAdder(),nativeCalls=new LongAdder(),avoided=new LongAdder(),verified=new LongAdder(),mismatches=new LongAdder(),
             bypassed=new LongAdder(),contended=new LongAdder();
         String report(Consumer c){
             return "consumer="+c+" requests="+requests.sum()+" localHits="+localHits.sum()+" sharedHits="+sharedHits.sum()+
-                " crossHits="+crossHits.sum()+" nativeCalls="+nativeCalls.sum()+" verified="+verified.sum()+" mismatches="+mismatches.sum()+
+                " crossHits="+crossHits.sum()+" nativeCalls="+nativeCalls.sum()+" avoided="+avoided.sum()+" verified="+verified.sum()+" mismatches="+mismatches.sum()+
                 " bypassed="+bypassed.sum()+" contended="+contended.sum();
         }
     }
@@ -61,9 +61,9 @@ public final class TerrainFieldBroker {
         final List<Worker> workers=new ArrayList<>();
         volatile boolean failed;
         Session(Mode mode){this.mode=mode;for(int i=0;i<STRIPES;i++)stripes[i]=new Stripe();}
-        synchronized Worker admit(){
+        synchronized Worker admit(Consumer hint){
             if(workers.size()>=MAX_WORKERS)return null;
-            var w=new Worker(this,workerHint(Thread.currentThread().getName()));workers.add(w);return w;
+            var w=new Worker(this,hint);workers.add(w);return w;
         }
         synchronized int workerCount(){return workers.size();}
     }
@@ -99,11 +99,21 @@ public final class TerrainFieldBroker {
         @Override public void close(){if(prior==null)SCOPE.remove();else SCOPE.set(prior);}
     }
     public static Scope enter(Consumer c){return new Scope(c);}
+    private static final class Admission {
+        final WeakReference<Session> session;
+        final Consumer hint;
+        WeakReference<Worker> worker;
+        boolean denied;
+        Admission(Session s){session=new WeakReference<>(s);hint=workerHint(Thread.currentThread().getName());}
+    }
     private static Worker worker(Session s){
-        var ref=LOCAL.get();var w=ref==null?null:ref.get();
-        if(w!=null&&w.session==s)return w;
-        w=s.admit();
-        if(w!=null)LOCAL.set(new WeakReference<>(w));
+        var a=LOCAL.get();
+        if(a==null||a.session.get()!=s){a=new Admission(s);LOCAL.set(a);}
+        if(a.denied||(a.hint==null&&SCOPE.get()==null))return null;
+        var w=a.worker==null?null:a.worker.get();
+        if(w!=null)return w;
+        w=s.admit(a.hint);
+        if(w==null)a.denied=true;else a.worker=new WeakReference<>(w);
         return w;
     }
     private static Consumer consumer(Worker w){
@@ -118,7 +128,6 @@ public final class TerrainFieldBroker {
     /** Cached result, or null to execute installed native/modded noise implementation. */
     public static Double lookup(Object owner,double x,double y,double z){
         var s=current;if(s==null||s.failed||!valid(x,y,z))return null;
-        if(SCOPE.get()==null&&workerHint(Thread.currentThread().getName())==null)return null;
         var w=worker(s);if(w==null)return null;
         var c=consumer(w);if(c==null)return null;
         var stats=s.stats[c.ordinal()];stats.requests.increment();
@@ -145,13 +154,12 @@ public final class TerrainFieldBroker {
         w.hits[c.ordinal()]++;
         // Every shadow hit, initial 256 hits per worker and periodic live hits execute native.
         long seq=++w.hitSequence;
-        if(s.mode==Mode.SHADOW||seq<=256||(seq&1023)==0)return null;
-        return value;
+        if(s.mode==Mode.SHADOW||seq<=256||(seq&1023)==0||s.failed||current!=s)return null;
+        stats.avoided.increment();return value;
     }
     /** Called only after installed native evaluation. In shadow, compare every cache hit. */
     public static void observe(Object owner,double x,double y,double z,double actual){
         var s=current;if(s==null||s.failed||!valid(x,y,z)||!Double.isFinite(actual))return;
-        if(SCOPE.get()==null&&workerHint(Thread.currentThread().getName())==null)return;
         var w=worker(s);if(w==null)return;
         var c=consumer(w);if(c==null)return;
         var stats=s.stats[c.ordinal()];stats.nativeCalls.increment();

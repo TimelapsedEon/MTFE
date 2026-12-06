@@ -73,10 +73,11 @@ def main():
     parser.add_argument("--slice-live", action="store_true")
     parser.add_argument("--broker-live", action="store_true")
     parser.add_argument("--pack-stack", action="store_true")
+    parser.add_argument("--vanilla", action="store_true")
     parser.add_argument("--opencl-shadow", action="store_true", help="Require FP64 OpenCL parity; software devices allowed for CI")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
-    mode = "c2me" if args.c2me else "tectonic"
+    mode = "vanilla" if args.vanilla else ("pack" if args.pack_stack else ("c2me" if args.c2me else "tectonic"))
     work = ROOT / "build" / "headless" / mode
     if work.exists():
         shutil.rmtree(work)
@@ -84,7 +85,7 @@ def main():
     mods = work / "mods"
     mods.mkdir()
     for filename, (url, digest) in PINS.items():
-        if filename.startswith("c2me") and not args.c2me:
+        if args.vanilla or (filename.startswith("c2me") and not args.c2me):
             continue
         download(url, mods / filename, digest)
     if args.pack_stack:
@@ -125,12 +126,13 @@ def main():
         shadow,on=reports[1]["broker"],reports[2]["broker"]
         base=statistics.median([reports[0]["elapsed_ms"],reports[3]["elapsed_ms"]])
         summary={"mode":mode,"pack_stack":args.pack_stack,"stages_equal":stages,"shadow":shadow,"on":on,
-                 "baseline_ms":base,"on_ms":reports[2]["elapsed_ms"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
+                 "baseline_ms":base,"on_ms":reports[2]["elapsed_ms"],
+                 "baseline_cpu_ms":statistics.median([reports[0]["process_cpu_ms"],reports[3]["process_cpu_ms"]]),"on_cpu_ms":reports[2]["process_cpu_ms"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
                  "full_equal":len({r["terrain_sha256"] for r in reports})==1,
                  "stream_network_hashes":[r["stream_hashes"] for r in reports]}
         (work/"broker-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
         print("MTFE_BROKER_SUMMARY "+json.dumps(summary),flush=True)
-        if not all(stages.values()) or not any(k.startswith("carvers_") for k in stages) or shadow["failed"] or on["failed"] or not sum(x["verified"] for x in shadow["consumers"].values()) or not sum(x["localHits"]+x["sharedHits"] for x in on["consumers"].values()):
+        if not all(stages.values()) or not any(k.startswith("carvers_") for k in stages) or shadow["failed"] or on["failed"] or not sum(x["verified"] for x in shadow["consumers"].values()) or not sum(x["avoided"] for x in on["consumers"].values()):
             raise RuntimeError("Native broker early-stage gate failed")
         if args.pack_stack:
             common=set.intersection(*(set(r["stream_hashes"]) for r in reports))
@@ -268,6 +270,8 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
     if result.returncode or not marker or "MTFE_HEADLESS_ERROR" in content:
         raise RuntimeError("Headless probe did not finish successfully")
     chunks, wall, fills, total, mean, maximum = marker.groups()
+    cpu=re.search(r"MTFE_PROCESS_CPU elapsedMs=(-?[\d.]+)",content)
+    if not cpu: raise RuntimeError("Missing process CPU evidence")
     coords = re.search(r"MTFE_HEADLESS_COORDS unique=(\d+) repeat=(\d+) maxPerCoordinate=(\d+) overflow=(\d+)", content)
     if not coords:
         raise RuntimeError("Coordinate probe did not report")
@@ -341,7 +345,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         if engine_report["roots"] != 15 or not engine_report["verified"] or engine_report["errors"] or engine_report["mismatches"]:
             raise RuntimeError("Engine shadow gate failed")
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
-    report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
+    report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "process_cpu_ms":float(cpu[1]), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
