@@ -42,3 +42,7 @@ RegionalLattice groups arbitrary chunk requests, deduplicates shared absolute-co
 ## Fifth increment: OpenCL normal-noise backend
 
 An optional JNA/OpenCL 1.2 executor uploads immutable seeded octave state and coordinates, runs batched FP64 normal-noise evaluation, and reads exact doubles. It requires a little-endian, round-to-nearest FP64 device with denormal and INF/NAN support. No relaxed math or FMA contraction; no client graphics context or third-party native files. Only diagnostics call the backend. No automatic substitution or dispatch scheduling yet. CI explicitly allows POCL CPU devices and compares every fixture sample directly with Minecraft, not merely with the Java recreation. This gate does not prove physical GPU performance or vendor-driver parity. Transfers are presently per noise batch; persistent buffers and GPU graph execution are future work.
+
+## Sixth increment: broader math coverage
+
+Software OpenCL conformance passed in both configurations, 92,160 raw-bit comparisons each, and regional parity passed 84,966 comparisons each. Add native-bound-preserving MIN/MAX, explicit normal-noise shift transforms, float Hermite splines, Y gradient and rarity-scaled noise. Preserve lazy branches and float intermediates. Legacy BlendedNoise is a positional native leaf; it is not an independent implementation or GPU-capable node. Blender and beardifier remain opaque. New operations are gated by the same native-reference comparisons. No context-sensitive nodes are silently approximated.

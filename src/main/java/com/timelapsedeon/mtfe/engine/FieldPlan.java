@@ -18,7 +18,7 @@ public final class FieldPlan {
         }
     }
     @FunctionalInterface public interface Sampler { double sample(Point p); }
-    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice, Axis, NoiseSample, ScalarMarker, Clamp {
+    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice, Axis, NoiseSample, ScalarMarker, Clamp, BoundedExtremum, Spline, WeirdNoise, Gradient {
         int axes();
     }
     public record Constant(double value) implements Node {
@@ -48,6 +48,33 @@ public final class FieldPlan {
     public record Clamp(Node input, Node min, Node max, boolean mathMinMax) implements Node {
         public Clamp { Objects.requireNonNull(input); Objects.requireNonNull(min); Objects.requireNonNull(max); }
         public int axes() { return input.axes() | min.axes() | max.axes(); }
+    }
+    /** Native MIN/MAX's strict bound check is preserved, including lazy evaluation. */
+    public record BoundedExtremum(boolean maximum,Node left,Node right,double rightBound) implements Node {
+        public BoundedExtremum { Objects.requireNonNull(left); Objects.requireNonNull(right); }
+        public int axes() { return left.axes()|right.axes(); }
+    }
+    /** Float-valued Hermite interpolation. Do not widen intermediate operations to double. */
+    public record Spline(Node coordinate,float[] locations,List<Node> values,float[] derivatives) implements Node {
+        public Spline {
+            Objects.requireNonNull(coordinate); values=List.copyOf(values);
+            locations=locations.clone(); derivatives=derivatives.clone();
+            if(locations.length==0 || locations.length!=values.size() || locations.length!=derivatives.length)
+                throw new IllegalArgumentException("Invalid spline knots");
+            for(int i=0;i<locations.length;i++)
+                if(!Float.isFinite(locations[i]) || !Float.isFinite(derivatives[i]) || (i>0 && locations[i]<=locations[i-1]))
+                    throw new IllegalArgumentException("Invalid spline interval");
+        }
+        @Override public float[] locations() { return locations.clone(); }
+        @Override public float[] derivatives() { return derivatives.clone(); }
+        public int axes() { int mask=coordinate.axes(); for(Node n:values) mask|=n.axes(); return mask; }
+    }
+    public record WeirdNoise(boolean type2,Node rarity,NoiseSampler sampler) implements Node {
+        public WeirdNoise { Objects.requireNonNull(rarity); Objects.requireNonNull(sampler); }
+        public int axes() { return XYZ; }
+    }
+    public record Gradient(int fromY,int toY,double fromValue,double toValue) implements Node {
+        public int axes() { return Y; }
     }
     public enum UnaryOp { ABS, SQUARE, CUBE, HALF_NEGATIVE, QUARTER_NEGATIVE, SQUEEZE, RECIPROCAL }
     public record Unary(UnaryOp op, Node input) implements Node {
@@ -86,6 +113,28 @@ public final class FieldPlan {
         private final IdentityHashMap<Node, Integer> axisMasks = new IdentityHashMap<>();
         private int entries;
         private long hits, evaluations, leafCalls;
+        private static float lerp(float t,float a,float b) { return a+t*(b-a); }
+        private float spline(Spline s,Point point) {
+            float x=(float)eval(s.coordinate(),point);
+            int low=0,high=s.locations.length;
+            // Upper-bound search matches the native knot selection at exact boundaries.
+            while(low<high) {
+                int mid=(low+high)>>>1;
+                if(x<s.locations[mid]) high=mid; else low=mid+1;
+            }
+            int i=low-1,last=s.locations.length-1;
+            if(i<0 || i==last) {
+                int end=i<0?0:last;
+                float v=(float)eval(s.values.get(end),point);
+                return s.derivatives[end]==0.0f?v:v+s.derivatives[end]*(x-s.locations[end]);
+            }
+            float a=s.locations[i],b=s.locations[i+1],width=b-a,t=(x-a)/width;
+            float va=(float)eval(s.values.get(i),point),vb=(float)eval(s.values.get(i+1),point);
+            float delta=vb-va;
+            float left=s.derivatives[i]*width-delta;
+            float right=-s.derivatives[i+1]*width+delta;
+            return lerp(t,va,vb)+t*(1.0f-t)*lerp(t,left,right);
+        }
         double eval(Node node, Point point) {
             if (node instanceof Constant c) return c.value();
             if (node instanceof Axis axis) return switch (axis.axes()) { case X -> point.x(); case Y -> point.y(); default -> point.z(); };
@@ -99,6 +148,24 @@ public final class FieldPlan {
                 case Axis axis -> throw new AssertionError("Axis handled above");
                 case NoiseSample n -> { leafCalls++; yield n.sampler().sample(eval(n.x(), point), eval(n.y(), point), eval(n.z(), point)); }
                 case ScalarMarker m -> eval(m.wrapped(), point);
+                case BoundedExtremum b -> {
+                    double left=eval(b.left(),point);
+                    if(b.maximum()?left>b.rightBound():left<b.rightBound()) yield left;
+                    double right=eval(b.right(),point);
+                    yield b.maximum()?Math.max(left,right):Math.min(left,right);
+                }
+                case Spline s -> spline(s,point);
+                case WeirdNoise w -> {
+                    double v=eval(w.rarity(),point);
+                    double d=w.type2()?(v < -0.75?0.5:v < -0.5?0.75:v < 0.5?1.0:v < 0.75?2.0:3.0)
+                            :(v < -0.5?0.75:v < 0.0?1.0:v < 0.5?1.5:2.0);
+                    leafCalls++;
+                    yield d*Math.abs(w.sampler().sample(point.x()/d,point.y()/d,point.z()/d));
+                }
+                case Gradient g -> {
+                    double t=((double)point.y()-g.fromY())/((double)g.toY()-g.fromY());
+                    yield t<0.0?g.fromValue():t>1.0?g.toValue():g.fromValue()+t*(g.toValue()-g.fromValue());
+                }
                 case Clamp c -> {
                     double v = eval(c.input(), point), lo = eval(c.min(), point), hi = eval(c.max(), point);
                     yield c.mathMinMax() ? Math.min(Math.max(v, lo), hi) : (v < lo ? lo : Math.min(v, hi));

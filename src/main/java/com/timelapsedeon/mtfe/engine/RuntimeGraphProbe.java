@@ -137,12 +137,10 @@ public final class RuntimeGraphProbe {
                 }
                 plan = name.startsWith(TECTONIC) ? tectonic(name.substring(TECTONIC.length()), args) : switch (name.substring(VANILLA.length())) {
                     case "Constant" -> Optional.of(new FieldPlan.Constant(number(args, "value")));
-                    case "YClampedGradient" -> Optional.of(nativeLeaf(function, FieldPlan.Y));
-                    // The seeded NormalNoise itself remains a native Java leaf in this milestone.
+                    case "YClampedGradient" -> Optional.of(new FieldPlan.Gradient((int)number(args,"fromY"),(int)number(args,"toY"),number(args,"fromValue"),number(args,"toValue")));
                     case "Noise" -> noise(args, false);
                     case "ShiftedNoise" -> noise(args, true);
-                    case "Shift" -> Optional.of(nativeLeaf(function, FieldPlan.XYZ));
-                    case "ShiftA", "ShiftB" -> Optional.of(nativeLeaf(function, FieldPlan.X | FieldPlan.Z));
+                    case "Shift", "ShiftA", "ShiftB" -> shift(name.substring(VANILLA.length()),args);
                     case "HolderHolder" -> {
                         Object h = args.get("function");
                         yield h instanceof Holder<?> holder && holder.value() instanceof DensityFunction child
@@ -154,9 +152,14 @@ public final class RuntimeGraphProbe {
                     case "Marker" -> child(args, "wrapped").map(n -> new FieldPlan.ScalarMarker(String.valueOf(args.get("type")), n));
                     case "Ap2" -> binary(args);
                     case "RangeChoice" -> choice(args);
-                    // Spline internals, blend, beardifier and unknown operations remain opaque.
+                    case "Spline" -> spline(args.get("spline"),0);
+                    case "WeirdScaledSampler" -> weird(args);
+                    // Blending, beardifier and unknown operations remain opaque.
                     default -> Optional.empty();
                 };
+            } else if(name.equals("net.minecraft.world.level.levelgen.synth.BlendedNoise")) {
+                // Legacy blended noise is still native. The scalar leaf depends only on position.
+                plan=Optional.of(nativeLeaf(function,FieldPlan.XYZ));
             }
         } catch (ReflectiveOperationException | RuntimeException e) {
             errors++;
@@ -259,11 +262,14 @@ public final class RuntimeGraphProbe {
     private Optional<FieldPlan.Node> binary(Map<String, Object> args) {
         var a = child(args, "argument1"); var b = child(args, "argument2");
         if (!(args.get("type") instanceof Enum<?> e) || a.isEmpty() || b.isEmpty()) return Optional.empty();
+        if(e.name().equals("MAX") || e.name().equals("MIN")) {
+            boolean max=e.name().equals("MAX");
+            DensityFunction right=(DensityFunction)args.get("argument2");
+            return Optional.of(new FieldPlan.BoundedExtremum(max,a.orElseThrow(),b.orElseThrow(),max?right.maxValue():right.minValue()));
+        }
         FieldPlan.BinaryOp op = switch (e.name()) {
             case "ADD" -> FieldPlan.BinaryOp.ADD;
             case "MUL" -> FieldPlan.BinaryOp.MULTIPLY_ZERO_SHORT_CIRCUIT;
-            // Native MIN/MAX may skip a branch using bounds, so do not lower until
-            // exact short-circuit semantics are modeled.
             default -> null;
         };
         return op == null ? Optional.empty() : Optional.of(new FieldPlan.Binary(op, a.orElseThrow(), b.orElseThrow()));
@@ -293,6 +299,61 @@ public final class RuntimeGraphProbe {
             nx = add(nx, sx.orElseThrow()); ny = add(ny, sy.orElseThrow()); nz = add(nz, sz.orElseThrow());
         }
         return Optional.of(new FieldPlan.NoiseSample(nx, ny, nz, snapshot(h)));
+    }
+    private Optional<FieldPlan.Node> shift(String type,Map<String,Object> args) {
+        if(!(args.get("offsetNoise") instanceof DensityFunction.NoiseHolder h) || h.noise()==null) return Optional.empty();
+        FieldPlan.Node x=scaled(FieldPlan.X,0.25), y=scaled(FieldPlan.Y,0.25), z=scaled(FieldPlan.Z,0.25);
+        if(type.equals("ShiftA")) y=constant(0.0);
+        if(type.equals("ShiftB")) { y=x; x=z; z=constant(0.0); }
+        return Optional.of(mul(new FieldPlan.NoiseSample(x,y,z,snapshot(h)),constant(4.0)));
+    }
+    private Optional<FieldPlan.Node> weird(Map<String,Object> args) {
+        var rarity=child(args,"input");
+        if(rarity.isEmpty() || !(args.get("noise") instanceof DensityFunction.NoiseHolder h) || h.noise()==null
+                || !(args.get("rarityValueMapper") instanceof Enum<?> mapper)) return Optional.empty();
+        if(!mapper.name().equals("TYPE1")&&!mapper.name().equals("TYPE2")) return Optional.empty();
+        return Optional.of(new FieldPlan.WeirdNoise(mapper.name().equals("TYPE2"),rarity.orElseThrow(),snapshot(h)));
+    }
+    private static Map<String,Object> recordValues(Object record) throws ReflectiveOperationException {
+        if(record==null || !record.getClass().isRecord()) throw new IllegalArgumentException("Not a record");
+        Map<String,Object> args=new HashMap<>();
+        for(RecordComponent part:record.getClass().getRecordComponents()) {
+            var accessor=part.getAccessor();
+            if(!accessor.trySetAccessible()) throw new IllegalAccessException(part.getName());
+            args.put(part.getName(),accessor.invoke(record));
+        }
+        return args;
+    }
+    private final IdentityHashMap<Object,Optional<FieldPlan.Node>> splines=new IdentityHashMap<>();
+    private Optional<FieldPlan.Node> spline(Object spline,int depth) throws ReflectiveOperationException {
+        if(spline==null || depth>64 || splines.size()>8192) return Optional.empty();
+        var previous=splines.get(spline);
+        if(previous!=null) return previous;
+        String type=spline.getClass().getName();
+        Optional<FieldPlan.Node> result=Optional.empty();
+        if(type.equals("net.minecraft.util.CubicSpline$Constant")) {
+            result=Optional.of(constant(number(recordValues(spline),"value")));
+        } else if(type.equals("net.minecraft.util.CubicSpline$Multipoint")) {
+            var args=recordValues(spline);
+            Object c=args.get("coordinate");
+            if(c!=null && c.getClass().getName().equals(VANILLA+"Spline$Coordinate")
+                    && recordValues(c).get("function") instanceof Holder<?> h && h.value() instanceof DensityFunction f) {
+                var coordinate=lower(f);
+                if(coordinate.isPresent() && args.get("locations") instanceof float[] locations
+                        && args.get("derivatives") instanceof float[] derivatives && args.get("values") instanceof List<?> values
+                        && values.size()<=1024) {
+                    List<FieldPlan.Node> children=new ArrayList<>();
+                    for(Object v:values) {
+                        var n=spline(v,depth+1);
+                        if(n.isEmpty()) return Optional.empty();
+                        children.add(n.orElseThrow());
+                    }
+                    result=Optional.of(new FieldPlan.Spline(coordinate.orElseThrow(),locations,children,derivatives));
+                }
+            }
+        }
+        splines.put(spline,result);
+        return result;
     }
     /** Explicit adapters for audited Tectonic record types. Shadow-only until versioned parity gates pass. */
     private Optional<FieldPlan.Node> tectonic(String type, Map<String, Object> args) {
