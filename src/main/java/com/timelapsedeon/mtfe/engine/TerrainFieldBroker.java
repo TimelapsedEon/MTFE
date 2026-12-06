@@ -1,0 +1,188 @@
+package com.timelapsedeon.mtfe.engine;
+
+import com.timelapsedeon.mtfe.optimization.ExactNoiseCache;
+import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
+import java.lang.ref.WeakReference;
+import java.util.*;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Live, exact native noise field broker. No replacement math, world access, generated
+ * height or LOD writes. Cache scope is the actual immutable seeded noise identity,
+ * never a seed alone. Bounded session owns caches; threads hold weak references.
+ * Shared tier is opportunistic and never waits for another consumer.
+ */
+public final class TerrainFieldBroker {
+    public enum Mode { OFF, SHADOW, ON }
+    public enum Consumer { CHUNK, BASE_HEIGHT, STREAMS, SEEDGEN }
+    private static final int LOCAL_SLOTS=8192, MAX_WORKERS=32, STRIPES=16, SHARED_SLOTS=2048;
+    private static final ThreadLocal<WeakReference<Worker>> LOCAL=new ThreadLocal<>();
+    private static final ThreadLocal<Consumer> SCOPE=new ThreadLocal<>();
+    private static volatile Session current;
+    private static volatile boolean streamsPresent,seedgenPresent;
+    private TerrainFieldBroker(){}
+    public static boolean allowed(){
+        return !NoiseMemoization.ENABLED&&SeededLive.MODE==SeededLive.Mode.OFF&&SliceLive.MODE==SliceLive.Mode.OFF;
+    }
+    public static boolean active(){return current!=null;}
+    public static Mode mode(){var s=current;return s==null?Mode.OFF:s.mode;}
+    public static void configure(boolean streams,boolean seedgen){streamsPresent=streams;seedgenPresent=seedgen;}
+    public static synchronized void setMode(Mode mode){
+        if(mode!=Mode.OFF&&!allowed())throw new IllegalStateException("Conflicting MTFE experimental backend enabled");
+        current=mode==Mode.OFF?null:new Session(mode);
+    }
+    public static synchronized void stop(){current=null;}
+    public static void start(){
+        stop();
+        String mode=System.getProperty("mtfe.broker","off").toLowerCase(Locale.ROOT);
+        if(mode.equals("shadow"))setMode(Mode.SHADOW);
+        else if(mode.equals("on"))setMode(Mode.ON);
+    }
+    private static final class Stats {
+        final LongAdder requests=new LongAdder(),localHits=new LongAdder(),sharedHits=new LongAdder(),
+            crossHits=new LongAdder(),nativeCalls=new LongAdder(),verified=new LongAdder(),mismatches=new LongAdder(),
+            bypassed=new LongAdder(),contended=new LongAdder();
+        String report(Consumer c){
+            return "consumer="+c+" requests="+requests.sum()+" localHits="+localHits.sum()+" sharedHits="+sharedHits.sum()+
+                " crossHits="+crossHits.sum()+" nativeCalls="+nativeCalls.sum()+" verified="+verified.sum()+" mismatches="+mismatches.sum()+
+                " bypassed="+bypassed.sum()+" contended="+contended.sum();
+        }
+    }
+    private static final class Stripe {
+        final ReentrantLock lock=new ReentrantLock();
+        final ExactNoiseCache cache=new ExactNoiseCache(SHARED_SLOTS);
+        final byte[] ownerConsumer=new byte[SHARED_SLOTS];
+    }
+    private static final class Session {
+        final Mode mode;
+        final Stats[] stats=Arrays.stream(Consumer.values()).map(x->new Stats()).toArray(Stats[]::new);
+        final Stripe[] stripes=new Stripe[STRIPES];
+        final List<Worker> workers=new ArrayList<>();
+        volatile boolean failed;
+        Session(Mode mode){this.mode=mode;for(int i=0;i<STRIPES;i++)stripes[i]=new Stripe();}
+        synchronized Worker admit(){
+            if(workers.size()>=MAX_WORKERS)return null;
+            var w=new Worker(this,workerHint(Thread.currentThread().getName()));workers.add(w);return w;
+        }
+        synchronized int workerCount(){return workers.size();}
+    }
+    private static final class Worker {
+        final Session session;
+        final Consumer hint;
+        final ExactNoiseCache local=new ExactNoiseCache(LOCAL_SLOTS);
+        final byte[] ownerConsumer=new byte[LOCAL_SLOTS];
+        long hitSequence;
+        // Disable a low-reuse local path for a bounded interval; re-evaluate later.
+        final int[] requests=new int[Consumer.values().length],hits=new int[Consumer.values().length],cooldown=new int[Consumer.values().length];
+        Worker(Session session,Consumer hint){this.session=session;this.hint=hint;}
+        boolean admit(Consumer c){
+            int i=c.ordinal();
+            if(cooldown[i]>0){cooldown[i]--;return false;}
+            if(requests[i]>=4096){
+                if(hits[i]<128){cooldown[i]=4096;requests[i]=hits[i]=0;return false;}
+                requests[i]=hits[i]=0;
+            }
+            requests[i]++;return true;
+        }
+    }
+    /** Observed worker names are attribution only, not a purity assumption. */
+    static Consumer workerHint(String name){
+        String n=name.toLowerCase(Locale.ROOT);
+        if(streamsPresent&&(n.startsWith("streamsreflowing-")||n.startsWith("sr-chunkfill-")))return Consumer.STREAMS;
+        if(seedgenPresent&&(n.startsWith("voxyseedgen worker")||n.startsWith("voxyseedgen fill")))return Consumer.SEEDGEN;
+        return null;
+    }
+    public static final class Scope implements AutoCloseable {
+        final Consumer prior;
+        Scope(Consumer c){prior=SCOPE.get();if(prior==null)SCOPE.set(c);}
+        @Override public void close(){if(prior==null)SCOPE.remove();else SCOPE.set(prior);}
+    }
+    public static Scope enter(Consumer c){return new Scope(c);}
+    private static Worker worker(Session s){
+        var ref=LOCAL.get();var w=ref==null?null:ref.get();
+        if(w!=null&&w.session==s)return w;
+        w=s.admit();
+        if(w!=null)LOCAL.set(new WeakReference<>(w));
+        return w;
+    }
+    private static Consumer consumer(Worker w){
+        if(w.hint!=null)return w.hint;
+        return SCOPE.get();
+    }
+    private static boolean valid(double x,double y,double z){
+        return Double.isFinite(x)&&Double.isFinite(y)&&Double.isFinite(z)&&Math.abs(x)<=1e9&&Math.abs(y)<=1e9&&Math.abs(z)<=1e9;
+    }
+    private static boolean share(int slot){return (slot&3)==0;}
+    private static Stripe stripe(Session s,int slot){return s.stripes[(slot>>>2)&(STRIPES-1)];}
+    /** Cached result, or null to execute installed native/modded noise implementation. */
+    public static Double lookup(Object owner,double x,double y,double z){
+        var s=current;if(s==null||s.failed||!valid(x,y,z))return null;
+        if(SCOPE.get()==null&&workerHint(Thread.currentThread().getName())==null)return null;
+        var w=worker(s);if(w==null)return null;
+        var c=consumer(w);if(c==null)return null;
+        var stats=s.stats[c.ordinal()];stats.requests.increment();
+        if(!w.admit(c)){stats.bypassed.increment();return null;}
+        int slot=w.local.slot(owner,x,y,z);
+        boolean found=w.local.find(slot,owner,x,y,z);
+        double value=0;
+        if(found){
+            value=w.local.value(slot);stats.localHits.increment();
+            if(w.ownerConsumer[slot]!=c.ordinal())stats.crossHits.increment();
+        }else if(share(slot)){
+            var sh=stripe(s,slot);
+            if(sh.lock.tryLock())try{
+                int at=sh.cache.slot(owner,x,y,z);
+                if(sh.cache.find(at,owner,x,y,z)){
+                    found=true;value=sh.cache.value(at);
+                    byte origin=sh.ownerConsumer[at];w.local.put(slot,owner,x,y,z,value);w.ownerConsumer[slot]=origin;
+                    stats.sharedHits.increment();if(origin!=c.ordinal())stats.crossHits.increment();
+                }
+            }finally{sh.lock.unlock();}
+            else stats.contended.increment();
+        }
+        if(!found)return null;
+        w.hits[c.ordinal()]++;
+        // Every shadow hit, initial 256 hits per worker and periodic live hits execute native.
+        long seq=++w.hitSequence;
+        if(s.mode==Mode.SHADOW||seq<=256||(seq&1023)==0)return null;
+        return value;
+    }
+    /** Called only after installed native evaluation. In shadow, compare every cache hit. */
+    public static void observe(Object owner,double x,double y,double z,double actual){
+        var s=current;if(s==null||s.failed||!valid(x,y,z)||!Double.isFinite(actual))return;
+        if(SCOPE.get()==null&&workerHint(Thread.currentThread().getName())==null)return;
+        var w=worker(s);if(w==null)return;
+        var c=consumer(w);if(c==null)return;
+        var stats=s.stats[c.ordinal()];stats.nativeCalls.increment();
+        if(w.cooldown[c.ordinal()]>0)return;
+        int slot=w.local.slot(owner,x,y,z);
+        if(w.local.contains(slot,owner,x,y,z)){
+            stats.verified.increment();
+            if(Double.doubleToRawLongBits(w.local.value(slot))!=Double.doubleToRawLongBits(actual)){
+                stats.mismatches.increment();s.failed=true;return;
+            }
+        }
+        w.local.put(slot,owner,x,y,z,actual);w.ownerConsumer[slot]=(byte)c.ordinal();
+        if(share(slot)){
+            var sh=stripe(s,slot);
+            if(sh.lock.tryLock())try{
+                int at=sh.cache.slot(owner,x,y,z);
+                if(sh.cache.contains(at,owner,x,y,z)&&Double.doubleToRawLongBits(sh.cache.value(at))!=Double.doubleToRawLongBits(actual)){
+                    stats.mismatches.increment();s.failed=true;return;
+                }
+                sh.cache.put(at,owner,x,y,z,actual);sh.ownerConsumer[at]=(byte)c.ordinal();
+            }finally{sh.lock.unlock();}
+            else stats.contended.increment();
+        }
+    }
+    public static List<String> report(){
+        var s=current;
+        if(s==null)return List.of("mode=OFF");
+        List<String> lines=new ArrayList<>();
+        lines.add("mode="+s.mode+" failed="+s.failed+" workers="+s.workerCount()+" maxWorkers="+MAX_WORKERS+
+            " localSlots="+LOCAL_SLOTS+" sharedSlots="+(STRIPES*SHARED_SLOTS));
+        for(var c:Consumer.values())lines.add(s.stats[c.ordinal()].report(c));
+        return lines;
+    }
+}

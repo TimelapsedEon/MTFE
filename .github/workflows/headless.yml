@@ -12,7 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         mode: [tectonic, c2me]
-        gate: [cache-verify, engine-shadow, seeded-live, slice-live]
+        gate: [cache-verify, engine-shadow, seeded-live, slice-live, broker-live]
+        include:
+          - mode: pack
+            gate: broker-live
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v5
@@ -29,7 +32,9 @@ jobs:
         run: |
           extra=""
           if [ "${{ matrix.gate }}" = engine-shadow ]; then extra="--opencl-shadow"; fi
-          if [ "${{ matrix.mode }}" = c2me ]; then
+          if [ "${{ matrix.mode }}" = pack ]; then
+            python3 scripts/headless_probe.py --accept-eula --broker-live --c2me --pack-stack
+          elif [ "${{ matrix.mode }}" = c2me ]; then
             python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} --c2me $extra
           else
             python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} $extra
@@ -45,6 +50,7 @@ jobs:
             build/headless/*/verification-summary.json
             build/headless/*/seeded-live-summary.json
             build/headless/*/slice-live-summary.json
+            build/headless/*/broker-summary.json
             build/headless/*/mtfe-probe.jfr
             build/headless/*/console*.log
             build/headless/*/install.log

@@ -71,6 +71,8 @@ def main():
     parser.add_argument("--engine-shadow", action="store_true")
     parser.add_argument("--seeded-live", action="store_true")
     parser.add_argument("--slice-live", action="store_true")
+    parser.add_argument("--broker-live", action="store_true")
+    parser.add_argument("--pack-stack", action="store_true")
     parser.add_argument("--opencl-shadow", action="store_true", help="Require FP64 OpenCL parity; software devices allowed for CI")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
@@ -85,6 +87,15 @@ def main():
         if filename.startswith("c2me") and not args.c2me:
             continue
         download(url, mods / filename, digest)
+    if args.pack_stack:
+        for version, filename in [
+            ("9Phpmmh2","StreamsReflowing-1.21.1-neoforge-2.17.5.jar"),
+            ("9vSFkDAr","zfastnoise-1.0.13+1.21.1+neoforge.jar")]:
+            req=urllib.request.Request("https://api.modrinth.com/v2/version/"+version,headers={"User-Agent":"TimelapsedEon-MTFE CI"})
+            with urllib.request.urlopen(req,timeout=60) as response:
+                metadata=json.load(response)
+            file=next(f for f in metadata["files"] if f["filename"]==filename)
+            download(file["url"],mods/filename,file["hashes"]["sha512"])
     jars = list((ROOT / "build" / "libs").glob("mtfe-*.jar"))
     jars = [p for p in jars if not p.name.endswith(("-sources.jar", "-javadoc.jar"))]
     if len(jars) != 1:
@@ -101,6 +112,30 @@ def main():
         "enable-query=false\nenable-rcon=false\n")
     if args.engine_shadow:
         run_trial(work, mode, args.c2me, False, 0, True, engine=True, opencl=args.opencl_shadow)
+    elif args.broker_live:
+        reports=[]
+        for i, broker_mode in enumerate(["off","shadow","on","off"],1):
+            world=work/"probe-world"
+            if world.exists(): shutil.rmtree(world)
+            reports.append(run_trial(work,mode,args.c2me,False,i,True,True,broker_mode=broker_mode))
+        stages={}
+        for name in ("noise","surface",*sorted(k for k in reports[0]["stage_trace"] if k.startswith("carvers_"))):
+            rows=[r["stage_trace"].get(name,{}) for r in reports]
+            stages[name]=all(len(x)==64 for x in rows) and all(x==rows[0] for x in rows)
+        shadow,on=reports[1]["broker"],reports[2]["broker"]
+        base=statistics.median([reports[0]["elapsed_ms"],reports[3]["elapsed_ms"]])
+        summary={"mode":mode,"pack_stack":args.pack_stack,"stages_equal":stages,"shadow":shadow,"on":on,
+                 "baseline_ms":base,"on_ms":reports[2]["elapsed_ms"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
+                 "full_equal":len({r["terrain_sha256"] for r in reports})==1,
+                 "stream_network_hashes":[r["stream_hashes"] for r in reports]}
+        (work/"broker-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+        print("MTFE_BROKER_SUMMARY "+json.dumps(summary),flush=True)
+        if not all(stages.values()) or not any(k.startswith("carvers_") for k in stages) or shadow["failed"] or on["failed"] or not sum(x["verified"] for x in shadow["consumers"].values()) or not sum(x["localHits"]+x["sharedHits"] for x in on["consumers"].values()):
+            raise RuntimeError("Native broker early-stage gate failed")
+        if args.pack_stack:
+            common=set.intersection(*(set(r["stream_hashes"]) for r in reports))
+            if common and any(len({r["stream_hashes"][k] for r in reports})!=1 for k in common):
+                raise RuntimeError("Streams watershed hash disagreement")
     elif args.slice_live:
         reports = []
         for i, slice_mode in enumerate(["off", "shadow", "replace"], 1):
@@ -214,12 +249,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off", slice_mode="off"):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off", slice_mode="off", broker_mode="off"):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
            "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
-           "-Dmtfe.sliceLive=" + slice_mode, "-Dmtfe.seededLive=" + seeded_mode, "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
+           "-Dmtfe.broker=" + broker_mode, "-Dmtfe.sliceLive=" + slice_mode, "-Dmtfe.seededLive=" + seeded_mode, "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
            "-Dmtfe.verifyCache=" + str(shadow).lower(), "-Dmtfe.engineShadow=" + str(engine).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
@@ -263,6 +298,15 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         raise RuntimeError("Missing native slice evidence")
     slice_report = dict(zip(("eligible","columns","compared","mismatches","replaced","position_errors","fallbacks","dispatches","computed"),map(int,sl.groups()[1:-1])))
     slice_report["unavailable"]=sl[11]=="true"
+    broker_headers=re.findall(r"MTFE_BROKER mode=(OFF|SHADOW|ON)(?: failed=(true|false) workers=(\d+))?",content)
+    if not broker_headers or broker_headers[0][0]!=broker_mode.upper():
+        raise RuntimeError("Missing broker mode evidence")
+    broker={"mode":broker_headers[0][0],"failed":broker_headers[0][1]=="true","consumers":{}}
+    for line in re.findall(r"MTFE_BROKER consumer=([^\r\n]+)",content):
+        parts=line.split()
+        if parts[0] not in broker["consumers"]:
+            broker["consumers"][parts[0]]={k:int(v) for k,v in (p.split("=") for p in parts[1:])}
+    stream_hashes={key:shape for key,shape in re.findall(r"\[SR-NETHASH\] plate (PlateKey\[.*?\]) .*?shape=([0-9a-f]+)",content)}
     engine_report = None
     if engine:
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
@@ -301,7 +345,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "stage_trace": traces, "slice_live": slice_report, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "stage_trace": traces, "broker":broker, "stream_hashes":stream_hashes, "slice_live": slice_report, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)

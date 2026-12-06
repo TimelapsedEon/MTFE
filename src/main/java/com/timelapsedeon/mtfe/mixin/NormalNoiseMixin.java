@@ -2,6 +2,7 @@ package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.optimization.ExactNoiseCache;
 import com.timelapsedeon.mtfe.engine.SeededLive;
+import com.timelapsedeon.mtfe.engine.TerrainFieldBroker;
 import com.timelapsedeon.mtfe.engine.SliceLive;
 import com.timelapsedeon.mtfe.engine.SeededNoise;
 import com.timelapsedeon.mtfe.engine.MinecraftNoiseSnapshot;
@@ -31,6 +32,10 @@ abstract class NormalNoiseMixin {
     }
     @Inject(method = "getValue(DDD)D", at = @At("HEAD"), cancellable = true)
     private void mtfe$lookup(double x, double y, double z, CallbackInfoReturnable<Double> cir) {
+        if(TerrainFieldBroker.active() && ((Object)this).getClass()==NormalNoise.class){
+            Double value=TerrainFieldBroker.lookup(this,x,y,z);
+            if(value!=null){cir.setReturnValue(value);return;}
+        }
         if(SliceLive.MODE==SliceLive.Mode.REPLACE && SliceLive.active()) {
             Double candidate=SliceLive.replace((NormalNoise)(Object)this,x,y,z);
             if(candidate!=null){cir.setReturnValue(candidate);return;}
@@ -48,6 +53,8 @@ abstract class NormalNoiseMixin {
 
     @Inject(method = "getValue(DDD)D", at = @At("RETURN"))
     private void mtfe$store(double x, double y, double z, CallbackInfoReturnable<Double> cir) {
+        if(TerrainFieldBroker.active() && ((Object)this).getClass()==NormalNoise.class)
+            TerrainFieldBroker.observe(this,x,y,z,cir.getReturnValueD());
         if(SliceLive.MODE==SliceLive.Mode.SHADOW && SliceLive.active()) SliceLive.verify((NormalNoise)(Object)this,x,y,z,cir.getReturnValueD());
         if(SeededLive.MODE==SeededLive.Mode.SHADOW && SeededLive.active()) SeededLive.verify(mtfe$state(),x,y,z,cir.getReturnValueD());
         if (!NoiseMemoization.ENABLED) return;

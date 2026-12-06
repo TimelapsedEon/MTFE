@@ -4,6 +4,7 @@ import com.mojang.logging.LogUtils;
 import com.timelapsedeon.mtfe.diagnostics.DensityAudit;
 import com.timelapsedeon.mtfe.diagnostics.HeadlessProbe;
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
+import com.timelapsedeon.mtfe.engine.TerrainFieldBroker;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.world.level.Level;
@@ -30,7 +31,13 @@ public final class MTFE {
         LOGGER.info("MTFE engine preview; seeded mode={}, noise timing enabled={}",com.timelapsedeon.mtfe.engine.SeededLive.MODE,NoiseTiming.ENABLED);
     }
 
-    private void starting(ServerAboutToStartEvent event) { NoiseTiming.reset(); com.timelapsedeon.mtfe.engine.SeededLive.newEpoch(); }
+    private void starting(ServerAboutToStartEvent event) {
+        NoiseTiming.reset();com.timelapsedeon.mtfe.engine.SeededLive.newEpoch();
+        TerrainFieldBroker.configure(ModList.get().isLoaded("streamsreflowing"),ModList.get().isLoaded("voxyseedgen")
+            ||MTFE.class.getClassLoader().getResource("mobius/voxyseedgen/terrain/SeedTerrain.class")!=null);
+        TerrainFieldBroker.start();
+        LOGGER.info("MTFE live broker mode={}",TerrainFieldBroker.mode());
+    }
 
     private void started(ServerStartedEvent event) {
         if (Boolean.getBoolean("mtfe.audit")) DensityAudit.log(event.getServer().getResourceManager());
@@ -39,6 +46,7 @@ public final class MTFE {
 
     private void stopped(ServerStoppedEvent event) {
         if (NoiseTiming.ENABLED) LOGGER.info("MTFE final noise timing: {}", NoiseTiming.report());
+        brokerReport();TerrainFieldBroker.stop();
         NoiseTiming.reset();
         com.timelapsedeon.mtfe.engine.SeededLive.newEpoch();
     }
@@ -50,7 +58,7 @@ public final class MTFE {
             return 0;
         }
         source.sendSuccess(()->Component.literal("MTFE engine conformance started. This synchronous diagnostic may temporarily stall the test world; see latest.log."),false);
-        for(String id:new String[]{"tectonic","lithostitched","c2me","roxy","voxy","voxyseedgen"}) {
+        for(String id:new String[]{"tectonic","lithostitched","c2me","roxy","voxy","voxyseedgen","streamsreflowing","zfastnoise"}) {
             String version=ModList.get().getModContainerById(id).map(c->c.getModInfo().getVersion().toString()).orElse("not listed by NeoForge");
             LOGGER.info("MTFE_COMPAT_MOD {}={}",id,version);
         }
@@ -68,12 +76,27 @@ public final class MTFE {
         }
     }
 
+    public static void brokerReport(){for(String line:TerrainFieldBroker.report())LOGGER.info("MTFE_BROKER {}",line);}
+    private int brokerMode(CommandSourceStack source,TerrainFieldBroker.Mode mode){
+        try{
+            brokerReport();TerrainFieldBroker.setMode(mode);
+            source.sendSuccess(()->Component.literal("MTFE native field broker: "+mode+" (experimental; GPU generation disabled)"),false);
+            return 1;
+        }catch(IllegalStateException conflict){source.sendFailure(Component.literal(conflict.getMessage()));return 0;}
+    }
     private void commands(RegisterCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("mtfe")
             .requires(source -> source.hasPermission(2))
             .then(Commands.literal("enginecheck")
                 .then(Commands.literal("cpu").executes(c->engineCheck(c.getSource(),false)))
                 .then(Commands.literal("gpu").executes(c->engineCheck(c.getSource(),true))))
+            .then(Commands.literal("accelerate")
+                .then(Commands.literal("on").executes(c->brokerMode(c.getSource(),TerrainFieldBroker.Mode.ON)))
+                .then(Commands.literal("off").executes(c->brokerMode(c.getSource(),TerrainFieldBroker.Mode.OFF)))
+                .then(Commands.literal("shadow").executes(c->brokerMode(c.getSource(),TerrainFieldBroker.Mode.SHADOW)))
+                .then(Commands.literal("report").executes(c->{
+                    brokerReport();
+                    c.getSource().sendSuccess(()->Component.literal(String.join(" | ",TerrainFieldBroker.report())),false);return 1;})))
             .then(Commands.literal("report").executes(context -> {
                 String result = NoiseTiming.ENABLED ? NoiseTiming.report() : "Noise timing disabled. Launch with -Dmtfe.timing=true.";
                 context.getSource().sendSuccess(() -> Component.literal(result), false);

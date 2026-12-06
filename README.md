@@ -2,7 +2,7 @@
 
 Experimental NeoForge 1.21.1 add-on for Tectonic. Objective: lower generation cost without changing terrain, biome placement, seeds or existing settings.
 
-## v0.1.0-alpha.2 — independent engine conformance preview
+## v0.1.0-alpha.3 — independent engine conformance preview
 
 This branch implements a typed mathematical graph, independent seeded normal-noise evaluator, bounded axis and exact-coordinate reuse, shared regional lattice, demand-batched CPU execution and optional FP64 OpenCL batch execution. It is **not yet a production world-generation accelerator**. The normal chunk lifecycle and rendering pipeline are unchanged by default. The experimental live replacement is restricted to disposable headless tests.
 
@@ -53,3 +53,7 @@ See [benchmark plan](docs/BENCHMARK.md). Next: inspect sampled execution hotspot
 ## License
 
 Project license remains All Rights Reserved pending owner selection. The upstream template license is retained. Tectonic's inspected source is CC0; no upstream code copied into this implementation.
+
+## Live opt-in broker
+
+`/mtfe accelerate on`, `shadow`, `report`, `off`. See [phase three red-team contract](docs/INTEGRATION.md). Default remains off; the opt-in broker reuses installed native noise results in eligible live workloads. No ordinary GPU generation or private SeedGen/Streams injection.

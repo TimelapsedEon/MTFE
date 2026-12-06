@@ -2,6 +2,10 @@ package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
 import com.timelapsedeon.mtfe.engine.SeededLive;
+import com.timelapsedeon.mtfe.engine.TerrainFieldBroker;
+import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.NoiseColumn;
+import net.minecraft.world.level.levelgen.Heightmap;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.world.level.levelgen.blending.Blender;
@@ -27,8 +31,23 @@ abstract class NoiseGeneratorMixin {
     @Unique private static final ThreadLocal<NoiseTiming.Sample> mtfe$sample = new ThreadLocal<>();
     @WrapMethod(method="doFill")
     private ChunkAccess mtfe$seededScope(Blender blender,StructureManager structures,RandomState random,ChunkAccess chunk,int minCellY,int cellCountY,Operation<ChunkAccess> original) {
+        if(TerrainFieldBroker.active()){
+            try(var scope=TerrainFieldBroker.enter(TerrainFieldBroker.Consumer.CHUNK)){
+                return original.call(blender,structures,random,chunk,minCellY,cellCountY);
+            }
+        }
         if(SeededLive.MODE==SeededLive.Mode.OFF) return original.call(blender,structures,random,chunk,minCellY,cellCountY);
         try(var scope=SeededLive.enter()) { return original.call(blender,structures,random,chunk,minCellY,cellCountY); }
+    }
+    @WrapMethod(method="getBaseHeight")
+    private int mtfe$heightScope(int x,int z,Heightmap.Types type,LevelHeightAccessor height,RandomState random,Operation<Integer> original){
+        if(!TerrainFieldBroker.active())return original.call(x,z,type,height,random);
+        try(var scope=TerrainFieldBroker.enter(TerrainFieldBroker.Consumer.BASE_HEIGHT)){return original.call(x,z,type,height,random);}
+    }
+    @WrapMethod(method="getBaseColumn")
+    private NoiseColumn mtfe$columnScope(int x,int z,LevelHeightAccessor height,RandomState random,Operation<NoiseColumn> original){
+        if(!TerrainFieldBroker.active())return original.call(x,z,height,random);
+        try(var scope=TerrainFieldBroker.enter(TerrainFieldBroker.Consumer.BASE_HEIGHT)){return original.call(x,z,height,random);}
     }
     @Inject(method = "doFill", at = @At("HEAD"))
     private void mtfe$begin(CallbackInfoReturnable<ChunkAccess> cir) {

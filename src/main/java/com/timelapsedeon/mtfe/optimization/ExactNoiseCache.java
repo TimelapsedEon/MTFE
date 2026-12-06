@@ -41,6 +41,7 @@ public final class ExactNoiseCache {
         return hit;
     }
 
+    public boolean contains(int slot,Object owner,double x,double y,double z){return matches(slot,owner,x,y,z);}
     private boolean matches(int slot, Object owner, double x, double y, double z) {
         return owners[slot] == owner
             && xs[slot] == Double.doubleToRawLongBits(x)
