@@ -118,14 +118,17 @@ def main():
         for i, broker_mode in enumerate(["off","shadow","on","off"],1):
             world=work/"probe-world"
             if world.exists(): shutil.rmtree(world)
-            reports.append(run_trial(work,mode,args.c2me,False,i,True,True,broker_mode=broker_mode))
+            reports.append(run_trial(work,mode,args.c2me,False,i,True,True,broker_mode=broker_mode,pack_stack=args.pack_stack))
         stages={}
-        for name in ("noise","surface",*sorted(k for k in reports[0]["stage_trace"] if k.startswith("carvers_"))):
+        stage_names=["pre_surface","surface",*sorted(k for k in reports[0]["stage_trace"] if k.startswith("carvers_"))]
+        noise_covered=all(len(r["stage_trace"].get("noise",{}))==64 for r in reports)
+        if noise_covered or not args.pack_stack: stage_names.insert(0,"noise")
+        for name in stage_names:
             rows=[r["stage_trace"].get(name,{}) for r in reports]
             stages[name]=all(len(x)==64 for x in rows) and all(x==rows[0] for x in rows)
         shadow,on=reports[1]["broker"],reports[2]["broker"]
         base=statistics.median([reports[0]["elapsed_ms"],reports[3]["elapsed_ms"]])
-        summary={"mode":mode,"pack_stack":args.pack_stack,"stages_equal":stages,"shadow":shadow,"on":on,
+        summary={"mode":mode,"pack_stack":args.pack_stack,"native_doFill_covered":noise_covered,"stages_equal":stages,"shadow":shadow,"on":on,
                  "baseline_ms":base,"on_ms":reports[2]["elapsed_ms"],
                  "baseline_cpu_ms":statistics.median([reports[0]["process_cpu_ms"],reports[3]["process_cpu_ms"]]),"on_cpu_ms":reports[2]["process_cpu_ms"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
                  "full_equal":len({r["terrain_sha256"] for r in reports})==1,
@@ -136,7 +139,9 @@ def main():
             raise RuntimeError("Native broker early-stage gate failed")
         if args.pack_stack:
             common=set.intersection(*(set(r["stream_hashes"]) for r in reports))
-            if common and any(len({r["stream_hashes"][k] for r in reports})!=1 for k in common):
+            if not common:
+                raise RuntimeError("No common Streams watershed evidence")
+            if any(len({r["stream_hashes"][k] for r in reports})!=1 for k in common):
                 raise RuntimeError("Streams watershed hash disagreement")
     elif args.slice_live:
         reports = []
@@ -251,7 +256,7 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off", slice_mode="off", broker_mode="off"):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off", slice_mode="off", broker_mode="off", pack_stack=False):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
@@ -284,14 +289,14 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
     hits, misses = map(int, cache.groups()[1:])
     stage_marker = re.search(r"MTFE_NOISE_STAGE chunks=(\d+) duplicates=(\d+) sha256=([0-9a-f]{64})", content)
     verify_marker = re.search(r"MTFE_CACHE_VERIFY enabled=(true|false) verified=(\d+) mismatches=(\d+)", content)
-    if stage and (not stage_marker or int(stage_marker[1]) != 64 or int(stage_marker[2]) != 0):
+    if stage and not pack_stack and (not stage_marker or int(stage_marker[1]) != 64 or int(stage_marker[2]) != 0):
         raise RuntimeError("Incomplete noise-stage fingerprint")
     if not verify_marker or (verify_marker[1] == "true") != shadow:
         raise RuntimeError("Missing shadow verification evidence")
     traces = {}
     for stage_name, x, z, digest in re.findall(r"MTFE_TRACE stage=(\w+) x=(-?\d+) z=(-?\d+) sha256=([0-9a-f]{64})", content):
         traces.setdefault(stage_name, {})[f"{x},{z}"] = digest
-    if stage and (len(traces.get("noise", {})) != 64 or len(traces.get("final", {})) != 64):
+    if stage and (len(traces.get("pre_surface" if pack_stack else "noise", {})) != 64 or len(traces.get("final", {})) != 64):
         raise RuntimeError("Missing required stage trace snapshots")
     live = re.search(r"MTFE_SEEDED_LIVE mode=(OFF|SHADOW|REPLACE) verified=(\d+) mismatches=(\d+) replaced=(\d+) fallbacks=(\d+) axisHits=(\d+) axisPreparations=(\d+) memoHits=(\d+) memoMisses=(\d+)",content)
     if not live or live[1] != seeded_mode.upper():
@@ -353,7 +358,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
-    if int(chunks) != 64 or int(fills) == 0:
+    if int(chunks) != 64 or (int(fills) == 0 and not pack_stack):
         raise RuntimeError("Expected 64 completed chunk requests and nonzero noise timing")
     if overflow or unique + repeated != int(fills) or (profile is not None and profile["total_samples"] == 0):
         raise RuntimeError("Incomplete coordinate or sampling evidence")

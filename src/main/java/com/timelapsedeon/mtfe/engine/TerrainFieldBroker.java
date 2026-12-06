@@ -15,19 +15,20 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class TerrainFieldBroker {
     public enum Mode { OFF, SHADOW, ON }
-    public enum Consumer { CHUNK, BASE_HEIGHT, STREAMS, SEEDGEN }
+    public enum Consumer { CHUNK, BASE_HEIGHT, STREAMS, SEEDGEN, GENERATION_WORKER }
     private static final int LOCAL_SLOTS=8192, MAX_WORKERS=32, STRIPES=16, SHARED_SLOTS=2048;
     private static final ThreadLocal<Admission> LOCAL=new ThreadLocal<>();
     private static final ThreadLocal<Consumer> SCOPE=new ThreadLocal<>();
     private static volatile Session current;
-    private static volatile boolean streamsPresent,seedgenPresent;
+    private static volatile boolean streamsPresent,seedgenPresent,c2mePresent;
     private TerrainFieldBroker(){}
     public static boolean allowed(){
         return !NoiseMemoization.ENABLED&&SeededLive.MODE==SeededLive.Mode.OFF&&SliceLive.MODE==SliceLive.Mode.OFF;
     }
     public static boolean active(){return current!=null;}
     public static Mode mode(){var s=current;return s==null?Mode.OFF:s.mode;}
-    public static void configure(boolean streams,boolean seedgen){streamsPresent=streams;seedgenPresent=seedgen;}
+    public static void configure(boolean streams,boolean seedgen){configure(streams,seedgen,false);}
+    public static void configure(boolean streams,boolean seedgen,boolean c2me){streamsPresent=streams;seedgenPresent=seedgen;c2mePresent=c2me;}
     public static synchronized void setMode(Mode mode){
         if(mode!=Mode.OFF&&!allowed())throw new IllegalStateException("Conflicting MTFE experimental backend enabled");
         current=mode==Mode.OFF?null:new Session(mode);
@@ -91,6 +92,7 @@ public final class TerrainFieldBroker {
         String n=name.toLowerCase(Locale.ROOT);
         if(streamsPresent&&(n.startsWith("streamsreflowing-")||n.startsWith("sr-chunkfill-")))return Consumer.STREAMS;
         if(seedgenPresent&&(n.startsWith("voxyseedgen worker")||n.startsWith("voxyseedgen fill")))return Consumer.SEEDGEN;
+        if(c2mePresent&&n.startsWith("c2me-worker-"))return Consumer.GENERATION_WORKER;
         return null;
     }
     public static final class Scope implements AutoCloseable {
@@ -117,8 +119,8 @@ public final class TerrainFieldBroker {
         return w;
     }
     private static Consumer consumer(Worker w){
-        if(w.hint!=null)return w.hint;
-        return SCOPE.get();
+        if(w.hint==Consumer.STREAMS||w.hint==Consumer.SEEDGEN)return w.hint;
+        var scope=SCOPE.get();return scope!=null?scope:w.hint;
     }
     private static boolean valid(double x,double y,double z){
         return Double.isFinite(x)&&Double.isFinite(y)&&Double.isFinite(z)&&Math.abs(x)<=1e9&&Math.abs(y)<=1e9&&Math.abs(z)<=1e9;

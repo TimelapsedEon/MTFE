@@ -71,6 +71,11 @@ abstract class NoiseGeneratorMixin {
             StageTrace.capture("noise", cir.getReturnValue());
         }
     }
+    // Diagnostic stage boundary independent of doFill. Other accelerators may replace it entirely.
+    @Inject(method = "buildSurface(Lnet/minecraft/server/level/WorldGenRegion;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/levelgen/RandomState;Lnet/minecraft/world/level/chunk/ChunkAccess;)V", at = @At("HEAD"), require = 0)
+    private void mtfe$preSurface(WorldGenRegion region, StructureManager structures, RandomState random, ChunkAccess chunk, CallbackInfo ci) {
+        StageTrace.capture("pre_surface", chunk);
+    }
     @Inject(method = "buildSurface(Lnet/minecraft/server/level/WorldGenRegion;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/levelgen/RandomState;Lnet/minecraft/world/level/chunk/ChunkAccess;)V", at = @At("RETURN"), require = 0)
     private void mtfe$surface(WorldGenRegion region, StructureManager structures, RandomState random, ChunkAccess chunk, CallbackInfo ci) {
         StageTrace.capture("surface", chunk);

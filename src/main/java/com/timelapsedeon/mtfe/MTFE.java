@@ -34,7 +34,7 @@ public final class MTFE {
     private void starting(ServerAboutToStartEvent event) {
         NoiseTiming.reset();com.timelapsedeon.mtfe.engine.SeededLive.newEpoch();
         TerrainFieldBroker.configure(ModList.get().isLoaded("streamsreflowing"),ModList.get().isLoaded("voxyseedgen")
-            ||MTFE.class.getClassLoader().getResource("mobius/voxyseedgen/terrain/SeedTerrain.class")!=null);
+            ||MTFE.class.getClassLoader().getResource("mobius/voxyseedgen/terrain/SeedTerrain.class")!=null,ModList.get().isLoaded("c2me"));
         TerrainFieldBroker.start();
         LOGGER.info("MTFE live broker mode={}",TerrainFieldBroker.mode());
     }
