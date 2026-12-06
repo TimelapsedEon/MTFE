@@ -31,36 +31,40 @@ public final class SeededNoise {
     public record Counters(long hits, long preparations) {
         Counters plus(Counters o) { return new Counters(hits + o.hits, preparations + o.preparations); }
     }
-    private record AxisData(int cell, double fraction, double fade) {}
+    private static final class AxisData { int cell; double fraction,fade; }
     private static double wrap(double value) {
         return value - (long)Math.floor(value / WRAP + 0.5) * WRAP;
     }
-    private static AxisData prepare(double input, double frequency, double origin) {
+    private static void prepare(double input, double frequency, double origin,AxisData out) {
         double shifted = wrap(input * frequency) + origin;
         int cell = (int)Math.floor(shifted);
         double u = shifted - cell;
-        return new AxisData(cell, u, u*u*u*(u*(u*6.0-15.0)+10.0));
+        out.cell=cell;out.fraction=u;out.fade=u*u*u*(u*(u*6.0-15.0)+10.0);
     }
     private static final class AxisTable {
         private final long[] keys;
-        private final AxisData[] data;
+        private final int[] cells;
+        private final double[] fractions,fades;
+        private final boolean[] valid;
+        private final AxisData scratch=new AxisData();
         private final double frequency, origin;
         private long hits, preparations;
         AxisTable(int slots, double frequency, double origin) {
-            this.keys = new long[slots]; this.data = new AxisData[slots];
+            this.keys=new long[slots];cells=new int[slots];fractions=new double[slots];fades=new double[slots];valid=new boolean[slots];
             this.frequency = frequency; this.origin = origin;
         }
         AxisData get(double v) {
             long bits = Double.doubleToRawLongBits(v);
-            if (data.length == 0) { preparations++; return prepare(v, frequency, origin); }
+            if(keys.length==0){preparations++;prepare(v,frequency,origin,scratch);return scratch;}
             long mixed = bits ^ (bits >>> 31);
             mixed *= 0x9e3779b97f4a7c15L;
-            int index = (int)(mixed ^ (mixed >>> 32)) & (data.length - 1);
-            AxisData existing = data[index];
-            if (existing != null && keys[index] == bits) { hits++; return existing; }
-            AxisData computed = prepare(v, frequency, origin);
-            keys[index] = bits; data[index] = computed; preparations++;
-            return computed;
+            int index=(int)(mixed^(mixed>>>32))&(keys.length-1);
+            if(valid[index]&&keys[index]==bits){
+                hits++;scratch.cell=cells[index];scratch.fraction=fractions[index];scratch.fade=fades[index];return scratch;
+            }
+            prepare(v,frequency,origin,scratch);
+            keys[index]=bits;cells[index]=scratch.cell;fractions[index]=scratch.fraction;fades[index]=scratch.fade;valid[index]=true;preparations++;
+            return scratch;
         }
         Counters counters() { return new Counters(hits, preparations); }
         Counters drain() { var c=counters(); hits=preparations=0; return c; }

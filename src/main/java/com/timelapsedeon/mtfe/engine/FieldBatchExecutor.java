@@ -13,13 +13,13 @@ public final class FieldBatchExecutor {
     private final OpenClNoiseBackend gpu;
     private final int gpuThreshold;
     private boolean gpuUnavailable;
-    private long cpuSamples,gpuSamples,gpuDispatches,gpuFailures,splits;
-    public record Counters(long cpuSamples,long gpuSamples,long gpuDispatches,long gpuFailures,long splits) {}
+    private long cpuSamples,gpuSamples,gpuDispatches,gpuFailures,splits,coordinateRequests,coordinateDuplicates;
+    public record Counters(long cpuSamples,long gpuSamples,long gpuDispatches,long gpuFailures,long splits,long coordinateRequests,long coordinateDuplicates) {}
     public FieldBatchExecutor(OpenClNoiseBackend gpu,int gpuThreshold) {
         if(gpuThreshold<1 || gpuThreshold>FieldPlan.MAX_BATCH) throw new IllegalArgumentException("Invalid dispatch threshold");
         this.gpu=gpu; this.gpuThreshold=gpuThreshold;
     }
-    public Counters counters() { return new Counters(cpuSamples,gpuSamples,gpuDispatches,gpuFailures,splits); }
+    public Counters counters() { return new Counters(cpuSamples,gpuSamples,gpuDispatches,gpuFailures,splits,coordinateRequests,coordinateDuplicates); }
     public FieldPlan.Result evaluate(List<FieldPlan.Node> roots,List<FieldPlan.Point> points) {
         if(points.size()>FieldPlan.MAX_BATCH || roots.size()>256) throw new IllegalArgumentException("Batch exceeds budget");
         var session=new Session(points);
@@ -48,6 +48,16 @@ public final class FieldBatchExecutor {
         return new FieldPlan.Result(result,new FieldPlan.Stats(session.hits,session.evaluations,session.leafCalls));
     }
     private double[] sample(FieldPlan.NoiseSampler sampler,double[] coords) {
+        coordinateRequests+=coords.length/3;
+        // Deduplicate only known deterministic seeded samplers, not arbitrary callbacks.
+        if(sampler instanceof SeededNoise.Session && coords.length>=384){
+            var compact=CoordinateBatch.of(coords);
+            coordinateDuplicates+=coords.length/3-compact.uniqueCount();
+            return compact.expand(sampleUnique(sampler,compact.unique()));
+        }
+        return sampleUnique(sampler,coords);
+    }
+    private double[] sampleUnique(FieldPlan.NoiseSampler sampler,double[] coords){
         int n=coords.length/3;
         if(gpu!=null && !gpuUnavailable && n>=gpuThreshold && sampler instanceof SeededNoise.Session seeded) {
             try {

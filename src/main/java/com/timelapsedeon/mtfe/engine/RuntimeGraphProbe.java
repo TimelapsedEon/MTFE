@@ -66,6 +66,7 @@ public final class RuntimeGraphProbe {
             for (int z : new int[]{-17, 0, 16, 1024})
                 for (int y : new int[]{-64, -1, 0, 63, 319}) points.add(new FieldPlan.Point(x, y, z));
         points.addAll(List.copyOf(points));
+        probe.verifyLithostitchedFixture();
         probe.verifySeededNoise();
         if(opencl) probe.verifyOpenCl(allowCpu);
         var eligible = probe.nodes.entrySet().stream().filter(e -> e.getValue().isPresent()).toList();
@@ -142,6 +143,7 @@ public final class RuntimeGraphProbe {
                 gpuVerified=(long)roots.size()*region.pointCount();
                 var stats=hybrid.counters();
                 MTFE.LOGGER.info("MTFE_OPENCL_RESIDENCY {}",device.counters());
+                MTFE.LOGGER.info("MTFE_COORDINATE_COMPRESSION hybridRequests={} hybridDuplicates={}",stats.coordinateRequests(),stats.coordinateDuplicates());
                 dispatches=stats.gpuDispatches();gpuSamples=stats.gpuSamples();failures=stats.gpuFailures();
             }
             if(dispatches==0 || gpuSamples==0 || failures!=0 || gpuMismatch!=0)
@@ -150,6 +152,7 @@ public final class RuntimeGraphProbe {
         long cpuVerified=(long)roots.size()*region.pointCount();
         MTFE.LOGGER.info("MTFE_BATCH_RESULT cpuVerified={} cpuMismatches={} gpuVerified={} gpuMismatches={} gpuDispatches={} gpuSamples={} gpuFailures={} splits={}",
                 cpuVerified,cpuMismatch,gpuVerified,gpuMismatch,dispatches,gpuSamples,failures,cpu.counters().splits());
+        MTFE.LOGGER.info("MTFE_COORDINATE_COMPRESSION cpuRequests={} cpuDuplicates={}",cpu.counters().coordinateRequests(),cpu.counters().coordinateDuplicates());
         MTFE.LOGGER.info("MTFE_ENGINE_TIMING scalarMs={} batchedCpuMs={} hybridMs={} openclInitMs={} (single diagnostic pass; not a worldgen benchmark)",scalarNanos/1e6,cpuNanos/1e6,hybridNanos/1e6,openclInitNanos/1e6);
         if(cpuMismatch!=0) throw new IllegalStateException("Batched JVM regional parity gate failed");
     }
@@ -221,6 +224,28 @@ public final class RuntimeGraphProbe {
         if (plan.isEmpty()) opaque.merge(name, 1, Integer::sum);
         nodes.put(function, plan);
         return plan;
+    }
+    private void verifyLithostitchedFixture() {
+        try {
+            Class<?> type=Class.forName(LITHO_SHIFT,false,RuntimeGraphProbe.class.getClassLoader());
+            var ctor=type.getConstructor(DensityFunction.class,DensityFunction.class,DensityFunction.class,DensityFunction.class);
+            var gradient=net.minecraft.world.level.levelgen.DensityFunctions.yClampedGradient(-64,320,-2,2);
+            var shift=net.minecraft.world.level.levelgen.DensityFunctions.constant(-0.75);
+            var nativeField=(DensityFunction)ctor.newInstance(gradient,shift,shift,shift);
+            var translated=lower(nativeField).orElseThrow();
+            var points=new ArrayList<FieldPlan.Point>();
+            for(int y=-67;y<=323;y++)points.add(new FieldPlan.Point(-16,y,17));
+            var scalar=FieldPlan.evaluate(List.of(translated),points);
+            var batch=new FieldBatchExecutor(null,512).evaluate(List.of(translated),points);
+            for(int i=0;i<points.size();i++){
+                var p=points.get(i);
+                long expected=Double.doubleToRawLongBits(nativeField.compute(new DensityFunction.SinglePointContext(p.x(),p.y(),p.z())));
+                if(expected!=Double.doubleToRawLongBits(scalar.values()[0][i])||expected!=Double.doubleToRawLongBits(batch.values()[0][i]))
+                    throw new IllegalStateException("Lithostitched shift fixture mismatch at "+p);
+            }
+            MTFE.LOGGER.info("MTFE_LITHO_SHIFT_RESULT verified={} mismatches=0",points.size()*2);
+        }catch(ClassNotFoundException absent){MTFE.LOGGER.info("MTFE_LITHO_SHIFT_RESULT unavailable");}
+        catch(ReflectiveOperationException e){throw new IllegalStateException("Lithostitched shift fixture failed",e);}
     }
     private Map<String,Integer> blockers(DensityFunction root) {
         var counts=new TreeMap<String,Integer>();
