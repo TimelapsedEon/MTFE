@@ -1,61 +1,26 @@
-# NeoForge 1.21.1 Mod Template
+# Make Tectonic Fast(er) (MTFE)
 
-A clean, buildable starting point for Minecraft Java Edition 1.21.1 mods under the `TimelapsedEon` GitHub account.
+Experimental NeoForge 1.21.1 add-on for Tectonic. Objective: lower generation cost without changing terrain, biome placement, seeds or existing settings.
 
-The template uses Java 21, NeoForge, ModDevGradle, Gradle Wrapper, Parchment mappings, JUnit 5, and GitHub Actions. Every push and pull request is compiled and tested; successful workflow runs provide the built JAR as a downloadable artifact.
+## v0.0.1 — diagnostic foundation
 
-## Start a new mod
+No terrain optimization is implemented or claimed. Requires Tectonic 3.x; compatibility with specific versions is not yet runtime verified. No client-only classes or new content.
 
-1. On GitHub, select **Use this template** and create a new repository. Do not create a conventional fork.
-2. Clone the new repository.
-3. Replace the template identity everywhere:
+- Launch with JVM argument `-Dmtfe.timing=true` to record synchronous `NoiseBasedChunkGenerator.doFill` durations; off by default.
+- Launch with `-Dmtfe.audit=true` to log the density resource census after the server starts; off by default.
+- Operator commands: `/mtfe report`, `/mtfe reset`, `/mtfe audit`.
+- Noise timings count completed fills across all noise-based dimensions; summed elapsed time is not CPU time or throughput. Live snapshots are approximate during concurrent writes. Exceptional fills are not counted; their thread-local sample is overwritten on the next fill. The probe assumes non-recursive doFill. C2ME may bypass the hook: verify nonzero counts before using a result.
+- Resource audit examines effective JSON definitions for Tectonic and Minecraft Overworld density functions. It counts textual references and cache markers, not actual calls, cache hits, or the resolved seeded graph. It may miss registry modifications or resources no longer available at runtime.
+- Diagnostics never rewrite the noise router. Use fresh benchmark worlds.
 
-   | Template value | Replace with |
-   | --- | --- |
-   | `mod_template` | Lowercase mod ID using letters, numbers, and underscores |
-   | `Mod Template` | Human-readable mod name |
-   | `ModTemplate` | Main Java class name |
-   | `com.timelapsedeon.modtemplate` | Unique Java package and Gradle group |
-   | `com/timelapsedeon/modtemplate` | Matching Java source directory |
-   | Template description, version, authors, and license | Values for the new mod |
+## Build
 
-4. Update this README for the actual project.
-5. Run the build:
+Java 21; `./gradlew build` (Windows: `gradlew.bat build`). The existing GitHub Actions workflow builds/tests and uploads JARs. Supply Tectonic and its dependencies in a real test instance. No Tectonic Java classes are linked at compile time.
 
-   ```bash
-   ./gradlew build
-   ```
+## Development
 
-The distributable JAR is written to `build/libs/`.
+See [benchmark plan](docs/BENCHMARK.md). Next: verify exact loaded Tectonic/C2ME builds, profile runtime density evaluations and establish existing compiler optimizations; only then introduce measured, independently switchable transformations. No new compiler or worker pool.
 
-On Windows, use `gradlew.bat build`.
+## License
 
-## Important files
-
-- `gradle.properties` - Minecraft, NeoForge, mappings, and mod metadata
-- `build.gradle` - build logic, run configurations, dependencies, tests, and metadata generation
-- `src/main/java` - Java source
-- `src/main/resources` - assets and data files
-- `src/main/templates/META-INF/neoforge.mods.toml` - generated NeoForge metadata template
-- `.github/workflows/build.yml` - continuous integration and downloadable JAR artifacts
-- `AGENTS.md` - engineering guidance for Codex and other coding agents
-
-## Development runs
-
-The Gradle project provides `runClient`, `runServer`, `runGameTestServer`, and `runData` configurations. IDEs that import Gradle projects can generate equivalent run configurations.
-
-The first Gradle import downloads Minecraft, NeoForge, mappings, and development dependencies. This can take several minutes.
-
-## Dependencies
-
-Add normal Maven repositories under `repositories` and dependencies under `dependencies` in `build.gradle`. Use `localRuntime` for optional mods needed only while testing.
-
-## Licensing
-
-`mod_license` defaults to `All Rights Reserved`. Choose the intended license before publishing a new mod. `TEMPLATE_LICENSE.txt` covers the upstream NeoForged MDK template files.
-
-## References
-
-- [NeoForge 1.21.1 documentation](https://docs.neoforged.net/docs/1.21.1/gettingstarted/)
-- [Official 1.21.1 ModDevGradle MDK](https://github.com/NeoForgeMDKs/MDK-1.21.1-ModDevGradle)
-- [NeoForge project versions](https://projects.neoforged.net/neoforged/neoforge)
+Project license remains All Rights Reserved pending owner selection. The upstream template license is retained. Tectonic's inspected source is CC0; no upstream code copied into this implementation.
