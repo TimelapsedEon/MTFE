@@ -26,7 +26,7 @@ jobs:
           if [ "${{ matrix.mode }}" = c2me ]; then
             python3 scripts/headless_probe.py --accept-eula --cache-ab --c2me
           else
-            python3 scripts/headless_probe.py --accept-eula
+            python3 scripts/headless_probe.py --accept-eula --cache-ab
           fi
       - name: Upload probe evidence
         if: always()
