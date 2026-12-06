@@ -2,7 +2,7 @@
 
 Experimental NeoForge 1.21.1 add-on for Tectonic. Objective: lower generation cost without changing terrain, biome placement, seeds or existing settings.
 
-## v0.1.0-alpha.1 — independent engine conformance preview
+## v0.1.0-alpha.2 — independent engine conformance preview
 
 This branch implements a typed mathematical graph, independent seeded normal-noise evaluator, bounded axis and exact-coordinate reuse, shared regional lattice, demand-batched CPU execution and optional FP64 OpenCL batch execution. It is **not yet a production world-generation accelerator**. The normal chunk lifecycle and rendering pipeline are unchanged by default. The experimental live replacement is restricted to disposable headless tests.
 

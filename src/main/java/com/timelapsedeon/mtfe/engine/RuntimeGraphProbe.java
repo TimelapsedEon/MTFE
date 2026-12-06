@@ -18,6 +18,9 @@ import java.util.*;
 public final class RuntimeGraphProbe {
     private static final String VANILLA = "net.minecraft.world.level.levelgen.DensityFunctions$";
     private static final String TECTONIC = "dev.worldgen.tectonic.worldgen.densityfunction.";
+    private static final String LITHO_SHIFT="dev.worldgen.lithostitched.impl.worldgen.densityfunction.ShiftDensityFunction";
+    private final Deque<DensityFunction> loweringStack=new ArrayDeque<>();
+    private final IdentityHashMap<DensityFunction,Set<DensityFunction>> dependencies=new IdentityHashMap<>();
     private static final int MAX_NODES = 8192;
     private final IdentityHashMap<DensityFunction, Optional<FieldPlan.Node>> nodes = new IdentityHashMap<>();
     private final Set<DensityFunction> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -54,6 +57,7 @@ public final class RuntimeGraphProbe {
             boolean translated = probe.lower(entry.getValue()).isPresent();
             if (translated) translatedRoots++;
             MTFE.LOGGER.info("MTFE_ENGINE_ROOT name={} translated={}", entry.getKey(), translated);
+            if(!translated) MTFE.LOGGER.info("MTFE_ENGINE_BLOCKERS root={} types={}",entry.getKey(),probe.blockers(entry.getValue()));
         }
         // Verify all discovered translatable nodes, in bounded groups, using repeated
         // regional coordinates and multiple heights. Unknown nodes are never evaluated.
@@ -137,6 +141,7 @@ public final class RuntimeGraphProbe {
                 gpuMismatch=compare(reference,result);
                 gpuVerified=(long)roots.size()*region.pointCount();
                 var stats=hybrid.counters();
+                MTFE.LOGGER.info("MTFE_OPENCL_RESIDENCY {}",device.counters());
                 dispatches=stats.gpuDispatches();gpuSamples=stats.gpuSamples();failures=stats.gpuFailures();
             }
             if(dispatches==0 || gpuSamples==0 || failures!=0 || gpuMismatch!=0)
@@ -156,18 +161,20 @@ public final class RuntimeGraphProbe {
     }
 
     private Optional<FieldPlan.Node> lower(DensityFunction function) {
+        if(!loweringStack.isEmpty()) dependencies.computeIfAbsent(loweringStack.peek(),k->Collections.newSetFromMap(new IdentityHashMap<>())).add(function);
         var previous = nodes.get(function);
         if (previous != null) return previous;
         if (nodes.size() + visiting.size() >= MAX_NODES || !visiting.add(function)) {
             errors++;
             return Optional.empty();
         }
+        loweringStack.push(function);
         Class<?> cls = function.getClass();
         String name = cls.getName();
         types.merge(name, 1, Integer::sum);
         Optional<FieldPlan.Node> plan = Optional.empty();
         try {
-            if ((name.startsWith(VANILLA) || name.startsWith(TECTONIC)) && cls.isRecord()) {
+            if ((name.startsWith(VANILLA) || name.startsWith(TECTONIC) || name.equals(LITHO_SHIFT)) && cls.isRecord()) {
                 Map<String, Object> args = new HashMap<>();
                 for (RecordComponent part : cls.getRecordComponents()) {
                     var accessor = part.getAccessor();
@@ -178,7 +185,7 @@ public final class RuntimeGraphProbe {
                     if (value instanceof DensityFunction child) lower(child);
                     else if (value instanceof Holder<?> h && h.value() instanceof DensityFunction child) lower(child);
                 }
-                plan = name.startsWith(TECTONIC) ? tectonic(name.substring(TECTONIC.length()), args) : switch (name.substring(VANILLA.length())) {
+                plan = name.equals(LITHO_SHIFT) ? coordinateShift(args) : name.startsWith(TECTONIC) ? tectonic(name.substring(TECTONIC.length()), args) : switch (name.substring(VANILLA.length())) {
                     case "Constant" -> Optional.of(new FieldPlan.Constant(number(args, "value")));
                     case "YClampedGradient" -> Optional.of(new FieldPlan.Gradient((int)number(args,"fromY"),(int)number(args,"toY"),number(args,"fromValue"),number(args,"toValue")));
                     case "Noise" -> noise(args, false);
@@ -208,11 +215,30 @@ public final class RuntimeGraphProbe {
             errors++;
             MTFE.LOGGER.warn("MTFE_ENGINE_TRANSLATION_ERROR type={}", name, e);
         } finally {
+            loweringStack.pop();
             visiting.remove(function);
         }
         if (plan.isEmpty()) opaque.merge(name, 1, Integer::sum);
         nodes.put(function, plan);
         return plan;
+    }
+    private Map<String,Integer> blockers(DensityFunction root) {
+        var counts=new TreeMap<String,Integer>();
+        var visited=Collections.newSetFromMap(new IdentityHashMap<DensityFunction,Boolean>());
+        var queue=new ArrayDeque<DensityFunction>();queue.add(root);
+        while(!queue.isEmpty()) {
+            var f=queue.removeFirst();
+            if(!visited.add(f)||nodes.getOrDefault(f,Optional.empty()).isPresent()) continue;
+            var children=dependencies.getOrDefault(f,Set.of()).stream().filter(n->nodes.getOrDefault(n,Optional.empty()).isEmpty()).toList();
+            if(children.isEmpty()) counts.merge(f.getClass().getName(),1,Integer::sum);
+            else queue.addAll(children);
+        }
+        return counts;
+    }
+    private Optional<FieldPlan.Node> coordinateShift(Map<String,Object> args) {
+        var n=child(args,"input");var x=child(args,"shiftX");var y=child(args,"shiftY");var z=child(args,"shiftZ");
+        if(n.isEmpty()||x.isEmpty()||y.isEmpty()||z.isEmpty()) return Optional.empty();
+        return Optional.of(new FieldPlan.CoordinateShift(n.orElseThrow(),x.orElseThrow(),y.orElseThrow(),z.orElseThrow()));
     }
     private SeededNoise.Session snapshot(DensityFunction.NoiseHolder holder) {
         return seeded.computeIfAbsent(holder.noise(), noise -> {
@@ -266,6 +292,8 @@ public final class RuntimeGraphProbe {
                     coords[i*3+2]=i<1536?((i/32)%4)*4.0:random.nextDouble(-30000000,30000000);
                 }
                 double[] actual=backend.evaluate(entry.getValue().state(),coords);
+                double[] repeated=backend.evaluate(entry.getValue().state(),coords);
+                for(int j=0;j<actual.length;j++) if(Double.doubleToRawLongBits(actual[j])!=Double.doubleToRawLongBits(repeated[j])) mismatches++;
                 for(int i=0;i<actual.length;i++) {
                     double expected=entry.getKey().getValue(coords[i*3],coords[i*3+1],coords[i*3+2]);
                     if(Double.doubleToRawLongBits(expected)!=Double.doubleToRawLongBits(actual[i])) {
@@ -274,6 +302,9 @@ public final class RuntimeGraphProbe {
                     verified++;
                 }
             }
+            var c=backend.counters();
+            MTFE.LOGGER.info("MTFE_OPENCL_RESIDENCY {}",c);
+            if(c.stateReuses()!=seeded.size()||c.stateUploads()!=seeded.size()||c.dispatches()!=2L*seeded.size()) throw new IllegalStateException("OpenCL residency gate failed");
         }
         MTFE.LOGGER.info("MTFE_OPENCL_RESULT states={} verified={} mismatches={}",seeded.size(),verified,mismatches);
         if(verified==0 || mismatches!=0) throw new IllegalStateException("OpenCL noise parity gate failed");

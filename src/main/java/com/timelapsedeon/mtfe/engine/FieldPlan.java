@@ -18,7 +18,7 @@ public final class FieldPlan {
         }
     }
     @FunctionalInterface public interface Sampler { double sample(Point p); }
-    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice, Axis, NoiseSample, ScalarMarker, Clamp, BoundedExtremum, Spline, WeirdNoise, Gradient {
+    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice, Axis, NoiseSample, ScalarMarker, Clamp, BoundedExtremum, Spline, WeirdNoise, Gradient, CoordinateShift {
         int axes();
     }
     public record Constant(double value) implements Node {
@@ -72,6 +72,15 @@ public final class FieldPlan {
     public record WeirdNoise(boolean type2,Node rarity,NoiseSampler sampler) implements Node {
         public WeirdNoise { Objects.requireNonNull(rarity); Objects.requireNonNull(sampler); }
         public int axes() { return XYZ; }
+    }
+    /** All offsets are evaluated in the original coordinate space. Java narrowing
+     * reproduces Lithostitched's SimpleContext.of(double,double,double). */
+    public record CoordinateShift(Node input,Node dx,Node dy,Node dz) implements Node {
+        public CoordinateShift { Objects.requireNonNull(input); Objects.requireNonNull(dx); Objects.requireNonNull(dy); Objects.requireNonNull(dz); }
+        public int axes() { return XYZ; } // conservative: do not project transformed inputs
+        public Point shifted(Point p,double x,double y,double z) {
+            return new Point((int)(p.x()+x),(int)(p.y()+y),(int)(p.z()+z));
+        }
     }
     public record Gradient(int fromY,int toY,double fromValue,double toValue) implements Node {
         public int axes() { return Y; }
@@ -162,6 +171,7 @@ public final class FieldPlan {
                     leafCalls++;
                     yield d*Math.abs(w.sampler().sample(point.x()/d,point.y()/d,point.z()/d));
                 }
+                case CoordinateShift s -> eval(s.input(),s.shifted(point,eval(s.dx(),point),eval(s.dy(),point),eval(s.dz(),point)));
                 case Gradient g -> {
                     double t=((double)point.y()-g.fromY())/((double)g.toY()-g.fromY());
                     yield t<0.0?g.fromValue():t>1.0?g.toValue():g.fromValue()+t*(g.toValue()-g.fromValue());

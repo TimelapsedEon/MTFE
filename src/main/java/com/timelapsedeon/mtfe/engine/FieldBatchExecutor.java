@@ -116,6 +116,7 @@ public final class FieldBatchExecutor {
                     case FieldPlan.ScalarMarker m -> todo.push(m.wrapped());
                     case FieldPlan.Spline s -> {todo.push(s.coordinate());todo.addAll(s.values());}
                     case FieldPlan.WeirdNoise w -> todo.push(w.rarity());
+                    case FieldPlan.CoordinateShift s -> {todo.push(s.input());todo.push(s.dx());todo.push(s.dy());todo.push(s.dz());}
                     default -> {}
                 }
             }
@@ -145,6 +146,15 @@ public final class FieldBatchExecutor {
                 case FieldPlan.Axis a -> {for(int p:missing){var v=points.get(p);store(c,p,switch(a.axes()){case FieldPlan.X->v.x();case FieldPlan.Y->v.y();default->v.z();});}}
                 case FieldPlan.Leaf l -> {for(int p:missing) store(c,p,l.sampler().sample(points.get(p)));leafCalls+=missing.length;}
                 case FieldPlan.ScalarMarker m -> {ensure(m.wrapped(),missing);for(int p:missing) store(c,p,value(m.wrapped(),p));}
+                case FieldPlan.CoordinateShift s -> {
+                    ensure(s.dx(),missing);ensure(s.dy(),missing);ensure(s.dz(),missing);
+                    var shifted=new ArrayList<FieldPlan.Point>(missing.length);
+                    for(int p:missing) shifted.add(s.shifted(points.get(p),value(s.dx(),p),value(s.dy(),p),value(s.dz(),p)));
+                    // A separate coordinate domain is necessary; never alias original point indices.
+                    var transformed=FieldBatchExecutor.this.evaluate(List.of(s.input()),shifted);
+                    hits+=transformed.stats().hits(); evaluations+=transformed.stats().evaluations(); leafCalls+=transformed.stats().nativeLeafCalls();
+                    for(int i=0;i<missing.length;i++) store(c,missing[i],transformed.values()[0][i]);
+                }
                 case FieldPlan.Gradient g -> {
                     for(int p:missing) {
                         double t=((double)points.get(p).y()-g.fromY())/((double)g.toY()-g.fromY());

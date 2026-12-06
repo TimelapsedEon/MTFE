@@ -29,6 +29,7 @@ public final class OpenClNoiseBackend implements AutoCloseable {
         int clSetKernelArg(Pointer kernel,int index,long size,Pointer arg);
         int clEnqueueNDRangeKernel(Pointer queue,Pointer kernel,int dim,Pointer offset,Pointer global,Pointer local,
                                    int n,Pointer waits,Pointer event);
+        int clEnqueueWriteBuffer(Pointer queue,Pointer buffer,int block,long offset,long size,Pointer src,int n,Pointer waits,Pointer event);
         int clEnqueueReadBuffer(Pointer queue,Pointer buffer,int block,long offset,long size,Pointer dst,
                                 int n,Pointer waits,Pointer event);
         int clFinish(Pointer queue);
@@ -43,6 +44,15 @@ public final class OpenClNoiseBackend implements AutoCloseable {
     private final String name;
     private Pointer context,queue,program,kernel;
     private boolean closed;
+    private static final int MAX_STATES=128;
+    private record DeviceState(Pointer perm,Pointer params,int first,int count,double scale,double factor) {}
+    private final IdentityHashMap<SeededNoise.State,DeviceState> states=new IdentityHashMap<>();
+    private Pointer coordinateBuffer,outputBuffer;
+    private Memory coordinates,output,arg,global;
+    private int capacity;
+    private long allocations,uploads,reuses,dispatches;
+    public record Counters(long allocations,long stateUploads,long stateReuses,long dispatches,int residentStates,int capacity) {}
+    public Counters counters() {return new Counters(allocations,uploads,reuses,dispatches,states.size(),capacity);}
     private OpenClNoiseBackend(CL cl,Pointer device,String name) {
         this.cl=cl; this.device=device; this.name=name;
     }
@@ -114,6 +124,7 @@ public final class OpenClNoiseBackend implements AutoCloseable {
             throw new IllegalStateException("OpenCL kernel build "+status+": "+log);
         }
         kernel=created(cl.clCreateKernel(program,"normal_batch",error),error,"kernel");
+        arg=new Memory(8);global=new Memory(8);
     }
     public String deviceName() { return name; }
     private static void finiteBound(double v,double bound) {
@@ -124,50 +135,71 @@ public final class OpenClNoiseBackend implements AutoCloseable {
         if(xyz.length%3!=0 || xyz.length==0 || xyz.length/3>MAX_POINTS || state.octaves()>MAX_OCTAVES)
             throw new IllegalArgumentException("Invalid batch size");
         for(double v:xyz) finiteBound(v,1e9);
-        finiteBound(state.secondScale(),16); finiteBound(state.factor(),1e9);
-        var octaves=new ArrayList<>(state.first()); octaves.addAll(state.second());
-        int count=octaves.size(), points=xyz.length/3;
+        int points=xyz.length/3;
+        DeviceState seed=resident(state);
+        ensureCapacity(points);
+        coordinates.write(0,xyz,0,xyz.length);
+        try {
+            check(cl.clEnqueueWriteBuffer(queue,coordinateBuffer,1,0,xyz.length*8L,coordinates,0,null,null),"write coordinates");
+            pointerArg(arg,0,coordinateBuffer);pointerArg(arg,1,seed.perm());pointerArg(arg,2,seed.params());
+            arg.setInt(0,seed.first());check(cl.clSetKernelArg(kernel,3,4,arg),"arg first");
+            arg.setInt(0,seed.count());check(cl.clSetKernelArg(kernel,4,4,arg),"arg count");
+            arg.setDouble(0,seed.scale());check(cl.clSetKernelArg(kernel,5,8,arg),"arg scale");
+            arg.setDouble(0,seed.factor());check(cl.clSetKernelArg(kernel,6,8,arg),"arg factor");
+            pointerArg(arg,7,outputBuffer);global.setLong(0,points);
+            check(cl.clEnqueueNDRangeKernel(queue,kernel,1,null,global,null,0,null,null),"dispatch");
+            check(cl.clEnqueueReadBuffer(queue,outputBuffer,1,0,points*8L,output,0,null,null),"read result");
+            dispatches++;
+            return output.getDoubleArray(0,points);
+        } catch(RuntimeException | LinkageError e) {
+            cl.clFinish(queue);
+            throw e;
+        }
+    }
+    private void ensureCapacity(int points) {
+        if(points<=capacity) return;
+        int next=1;
+        while(next<points) next*=2;
+        Pointer cb=null,ob=null;Memory c=null,o=null;
+        try {
+            c=new Memory(next*24L);o=new Memory(next*8L);
+            cb=allocate(READ_ONLY,c.size(),null);
+            ob=allocate(WRITE_ONLY,o.size(),null);
+        } catch(RuntimeException | LinkageError e) {
+            release(cb);release(ob);if(c!=null)c.close();if(o!=null)o.close();throw e;
+        }
+        release(coordinateBuffer);release(outputBuffer);
+        if(coordinates!=null)coordinates.close();if(output!=null)output.close();
+        coordinateBuffer=cb;outputBuffer=ob;coordinates=c;output=o;capacity=next;
+    }
+    private DeviceState resident(SeededNoise.State state) {
+        var previous=states.get(state);
+        if(previous!=null){reuses++;return previous;}
+        finiteBound(state.secondScale(),16);finiteBound(state.factor(),1e9);
+        var octaves=new ArrayList<>(state.first());octaves.addAll(state.second());
+        int count=octaves.size();
         byte[] perms=new byte[Math.max(1,count)*256];
         double[] params=new double[Math.max(1,count)*6];
-        for(int i=0;i<count;i++) {
-            var o=octaves.get(i);
-            System.arraycopy(o.permutation(),0,perms,i*256,256);
+        for(int i=0;i<count;i++){
+            var o=octaves.get(i);System.arraycopy(o.permutation(),0,perms,i*256,256);
             double[] p={o.ox(),o.oy(),o.oz(),o.frequency(),o.amplitude(),o.persistence()};
-            for(int j=0;j<6;j++) {
-                finiteBound(p[j],j<3?1024:j==3?1e6:1e9);
-                params[i*6+j]=p[j];
-            }
+            for(int j=0;j<6;j++){finiteBound(p[j],j<3?1024:j==3?1e6:1e9);params[i*6+j]=p[j];}
         }
-        var error=new IntByReference();
-        List<Pointer> buffers=new ArrayList<>(4);
-        try(var coordinates=new Memory(xyz.length*8L);var permutation=new Memory(perms.length);
-            var parameters=new Memory(params.length*8L);var output=new Memory(points*8L);
-            var arg=new Memory(8);var global=new Memory(8)) {
-            coordinates.write(0,xyz,0,xyz.length); permutation.write(0,perms,0,perms.length);
-            parameters.write(0,params,0,params.length);
-            Pointer coords=buffer(buffers,READ_ONLY|COPY_HOST_PTR,coordinates.size(),coordinates,error);
-            Pointer perm=buffer(buffers,READ_ONLY|COPY_HOST_PTR,permutation.size(),permutation,error);
-            Pointer param=buffer(buffers,READ_ONLY|COPY_HOST_PTR,parameters.size(),parameters,error);
-            Pointer out=buffer(buffers,WRITE_ONLY,output.size(),null,error);
-            pointerArg(arg,0,coords); pointerArg(arg,1,perm); pointerArg(arg,2,param);
-            arg.setInt(0,state.first().size()); check(cl.clSetKernelArg(kernel,3,4,arg),"arg first");
-            arg.setInt(0,count); check(cl.clSetKernelArg(kernel,4,4,arg),"arg count");
-            arg.setDouble(0,state.secondScale()); check(cl.clSetKernelArg(kernel,5,8,arg),"arg scale");
-            arg.setDouble(0,state.factor()); check(cl.clSetKernelArg(kernel,6,8,arg),"arg factor");
-            pointerArg(arg,7,out); global.setLong(0,points);
-            check(cl.clEnqueueNDRangeKernel(queue,kernel,1,null,global,null,0,null,null),"dispatch");
-            check(cl.clEnqueueReadBuffer(queue,out,1,0,output.size(),output,0,null,null),"read result");
-            return output.getDoubleArray(0,points);
-        } finally {
-            // On exceptional dispatch/read paths, let queued work finish before releasing buffers.
-            cl.clFinish(queue);
-            for(Pointer buffer:buffers) cl.clReleaseMemObject(buffer);
-        }
+        // Bound device state; clear only after previous synchronous calls have completed.
+        if(states.size()>=MAX_STATES){for(var s:states.values()){release(s.perm());release(s.params());}states.clear();}
+        Pointer perm=null,param=null;
+        try(var pm=new Memory(perms.length);var dm=new Memory(params.length*8L)){
+            pm.write(0,perms,0,perms.length);dm.write(0,params,0,params.length);
+            perm=allocate(READ_ONLY|COPY_HOST_PTR,pm.size(),pm);
+            param=allocate(READ_ONLY|COPY_HOST_PTR,dm.size(),dm);
+            var seed=new DeviceState(perm,param,state.first().size(),count,state.secondScale(),state.factor());
+            states.put(state,seed);uploads++;return seed;
+        }catch(RuntimeException | LinkageError e){release(perm);release(param);throw e;}
     }
-    private Pointer buffer(List<Pointer> allocated,long flags,long bytes,Pointer host,IntByReference error) {
-        Pointer p=created(cl.clCreateBuffer(context,flags,bytes,host,error),error,"buffer");
-        allocated.add(p); return p;
+    private Pointer allocate(long flags,long bytes,Pointer host){
+        var error=new IntByReference();var p=created(cl.clCreateBuffer(context,flags,bytes,host,error),error,"buffer");allocations++;return p;
     }
+    private void release(Pointer p){if(p!=null)cl.clReleaseMemObject(p);}
     private void pointerArg(Memory arg,int index,Pointer value) {
         arg.setPointer(0,value); check(cl.clSetKernelArg(kernel,index,8,arg),"buffer arg "+index);
     }
@@ -175,6 +207,9 @@ public final class OpenClNoiseBackend implements AutoCloseable {
         if(closed) return;
         closed=true;
         if(queue!=null) cl.clFinish(queue);
+        for(var s:states.values()){release(s.perm());release(s.params());}states.clear();
+        release(coordinateBuffer);release(outputBuffer);
+        if(coordinates!=null)coordinates.close();if(output!=null)output.close();if(arg!=null)arg.close();if(global!=null)global.close();
         if(kernel!=null) cl.clReleaseKernel(kernel);
         if(program!=null) cl.clReleaseProgram(program);
         if(queue!=null) cl.clReleaseCommandQueue(queue);
