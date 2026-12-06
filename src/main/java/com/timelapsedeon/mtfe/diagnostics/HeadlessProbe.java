@@ -37,6 +37,8 @@ public final class HeadlessProbe {
                 NoiseMemoization.reset();
                 com.timelapsedeon.mtfe.engine.SeededLive.reset();
                 com.timelapsedeon.mtfe.engine.SliceLive.arm(level);
+                for(String line:com.timelapsedeon.mtfe.engine.TerrainFieldBroker.report())
+                    MTFE.LOGGER.info("MTFE_BROKER_STARTUP {}",line);
                 if(com.timelapsedeon.mtfe.engine.TerrainFieldBroker.active())com.timelapsedeon.mtfe.engine.TerrainFieldBroker.start();
                 long cpuStart=ProcessHandle.current().info().totalCpuDuration().orElse(Duration.ZERO).toNanos();
                 long start = System.nanoTime();

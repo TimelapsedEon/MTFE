@@ -130,11 +130,14 @@ def main():
         base=statistics.median([reports[0]["elapsed_ms"],reports[3]["elapsed_ms"]])
         summary={"mode":mode,"pack_stack":args.pack_stack,"native_doFill_covered":noise_covered,"stages_equal":stages,"shadow":shadow,"on":on,
                  "baseline_ms":base,"on_ms":reports[2]["elapsed_ms"],
-                 "baseline_cpu_ms":statistics.median([reports[0]["process_cpu_ms"],reports[3]["process_cpu_ms"]]),"on_cpu_ms":reports[2]["process_cpu_ms"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
+                 "baseline_cpu_ms":statistics.median([reports[0]["process_cpu_ms"],reports[3]["process_cpu_ms"]]),"on_cpu_ms":reports[2]["process_cpu_ms"],
+                 "startup_shadow":reports[1]["broker_startup"],"startup_on":reports[2]["broker_startup"],"baseline_full_repeatable":reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
                  "full_equal":len({r["terrain_sha256"] for r in reports})==1,
                  "stream_network_hashes":[r["stream_hashes"] for r in reports]}
         (work/"broker-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
         print("MTFE_BROKER_SUMMARY "+json.dumps(summary),flush=True)
+        if reports[1]["broker_startup"]["failed"] or reports[2]["broker_startup"]["failed"]:
+            raise RuntimeError("Native broker startup parity gate failed")
         if not all(stages.values()) or not any(k.startswith("carvers_") for k in stages) or shadow["failed"] or on["failed"] or not sum(x["verified"] for x in shadow["consumers"].values()) or not sum(x["avoided"] for x in on["consumers"].values()):
             raise RuntimeError("Native broker early-stage gate failed")
         if args.pack_stack:
@@ -307,14 +310,18 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         raise RuntimeError("Missing native slice evidence")
     slice_report = dict(zip(("eligible","columns","compared","mismatches","replaced","position_errors","fallbacks","dispatches","computed"),map(int,sl.groups()[1:-1])))
     slice_report["unavailable"]=sl[11]=="true"
-    broker_headers=re.findall(r"MTFE_BROKER mode=(OFF|SHADOW|ON)(?: failed=(true|false) workers=(\d+))?",content)
-    if not broker_headers or broker_headers[0][0]!=broker_mode.upper():
-        raise RuntimeError("Missing broker mode evidence")
-    broker={"mode":broker_headers[0][0],"failed":broker_headers[0][1]=="true","consumers":{}}
-    for line in re.findall(r"MTFE_BROKER consumer=([^\r\n]+)",content):
-        parts=line.split()
-        if parts[0] not in broker["consumers"]:
-            broker["consumers"][parts[0]]={k:int(v) for k,v in (p.split("=") for p in parts[1:])}
+    def parse_broker(prefix):
+        headers=re.findall(prefix+r" mode=(OFF|SHADOW|ON)(?: failed=(true|false) workers=(\d+))?",content)
+        if not headers or headers[0][0]!=broker_mode.upper():
+            raise RuntimeError("Missing broker mode evidence: "+prefix)
+        data={"mode":headers[0][0],"failed":headers[0][1]=="true","consumers":{}}
+        for line in re.findall(prefix+r" consumer=([^\r\n]+)",content):
+            parts=line.split()
+            if parts[0] not in data["consumers"]:
+                data["consumers"][parts[0]]={k:int(v) for k,v in (p.split("=") for p in parts[1:])}
+        return data
+    broker=parse_broker("MTFE_BROKER")
+    broker_startup=parse_broker("MTFE_BROKER_STARTUP")
     stream_hashes={key:shape for key,shape in re.findall(r"\[SR-NETHASH\] plate (PlateKey\[.*?\]) .*?shape=([0-9a-f]+)",content)}
     engine_report = None
     if engine:
@@ -354,7 +361,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "stage_trace": traces, "broker":broker, "stream_hashes":stream_hashes, "slice_live": slice_report, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "stage_trace": traces, "broker":broker, "broker_startup":broker_startup, "stream_hashes":stream_hashes, "slice_live": slice_report, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
