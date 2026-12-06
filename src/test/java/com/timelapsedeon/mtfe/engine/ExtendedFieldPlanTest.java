@@ -20,8 +20,13 @@ class ExtendedFieldPlanTest {
         assertEquals(0.625,run(curve,1,0,0));
         assertEquals(2,run(curve,2,0,0));
         assertEquals(4,run(curve,10,0,0));
-        assertThrows(IllegalArgumentException.class,()->new FieldPlan.Spline(new FieldPlan.Axis(1),new float[]{1,1},
+        assertThrows(IllegalArgumentException.class,()->new FieldPlan.Spline(new FieldPlan.Axis(1),new float[]{1,0},
                 List.of(new FieldPlan.Constant(0),new FieldPlan.Constant(1)),new float[]{0,0}));
+    }
+    @Test void repeatedKnotKeepsUpperBoundSelection() {
+        var curve=new FieldPlan.Spline(new FieldPlan.Axis(FieldPlan.X),new float[]{0,1,1,2},
+                List.of(new FieldPlan.Constant(0),new FieldPlan.Constant(1),new FieldPlan.Constant(3),new FieldPlan.Constant(4)),new float[]{0,0,0,0});
+        assertEquals(3,run(curve,1,0,0));
     }
     @Test void gradientClampsAndRetainsYDependency() {
         var n=new FieldPlan.Gradient(-64,320,2,-2);

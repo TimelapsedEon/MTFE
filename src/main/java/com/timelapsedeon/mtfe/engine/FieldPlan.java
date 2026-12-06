@@ -62,7 +62,7 @@ public final class FieldPlan {
             if(locations.length==0 || locations.length!=values.size() || locations.length!=derivatives.length)
                 throw new IllegalArgumentException("Invalid spline knots");
             for(int i=0;i<locations.length;i++)
-                if(!Float.isFinite(locations[i]) || !Float.isFinite(derivatives[i]) || (i>0 && locations[i]<=locations[i-1]))
+                if(!Float.isFinite(locations[i]) || (i>0 && locations[i]<locations[i-1]))
                     throw new IllegalArgumentException("Invalid spline interval");
         }
         @Override public float[] locations() { return locations.clone(); }

@@ -348,7 +348,12 @@ public final class RuntimeGraphProbe {
                         if(n.isEmpty()) return Optional.empty();
                         children.add(n.orElseThrow());
                     }
-                    result=Optional.of(new FieldPlan.Spline(coordinate.orElseThrow(),locations,children,derivatives));
+                    try {
+                        result=Optional.of(new FieldPlan.Spline(coordinate.orElseThrow(),locations,children,derivatives));
+                    } catch(IllegalArgumentException unsupported) {
+                        // Runtime graph is authoritative; do not normalize/reorder exotic knots.
+                        MTFE.LOGGER.warn("MTFE_SPLINE_UNSUPPORTED knots={} derivatives={}",Arrays.toString(locations),Arrays.toString(derivatives));
+                    }
                 }
             }
         }
