@@ -35,6 +35,7 @@ public final class HeadlessProbe {
                 if (profile) recording.start();
                 NoiseTiming.reset();
                 NoiseMemoization.reset();
+                com.timelapsedeon.mtfe.engine.SeededLive.reset();
                 long start = System.nanoTime();
                 int chunks = 0;
                 for (int z = 65; z < 73; z++) {
@@ -53,6 +54,7 @@ public final class HeadlessProbe {
                 MTFE.LOGGER.info("MTFE_NOISE_CACHE enabled={} {}", NoiseMemoization.ENABLED, NoiseMemoization.report());
                 if (NoiseStageFingerprint.ENABLED) MTFE.LOGGER.info("MTFE_NOISE_STAGE {}", NoiseStageFingerprint.report());
                 MTFE.LOGGER.info("MTFE_CACHE_VERIFY enabled={} {}", NoiseMemoization.VERIFY, NoiseMemoization.verificationReport());
+                MTFE.LOGGER.info("MTFE_SEEDED_LIVE {}",com.timelapsedeon.mtfe.engine.SeededLive.report());
                 StageTrace.report(level);
                 MTFE.LOGGER.info("MTFE_TERRAIN_HASH {}", TerrainFingerprint.hash(level, 65, 73));
             }

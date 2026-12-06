@@ -69,6 +69,7 @@ def main():
     parser.add_argument("--cache-ab", action="store_true")
     parser.add_argument("--cache-verify", action="store_true")
     parser.add_argument("--engine-shadow", action="store_true")
+    parser.add_argument("--seeded-live", action="store_true")
     parser.add_argument("--opencl-shadow", action="store_true", help="Require FP64 OpenCL parity; software devices allowed for CI")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
@@ -99,6 +100,36 @@ def main():
         "enable-query=false\nenable-rcon=false\n")
     if args.engine_shadow:
         run_trial(work, mode, args.c2me, False, 0, True, engine=True, opencl=args.opencl_shadow)
+    elif args.seeded_live:
+        reports = []
+        for i, seeded_mode in enumerate(["off", "shadow", "replace", "off"], 1):
+            world = work / "probe-world"
+            if world.exists():
+                shutil.rmtree(world)
+            reports.append(run_trial(work, mode, args.c2me, False, i, True, True, seeded_mode=seeded_mode))
+        shadow = reports[1]["seeded_live"]
+        replace = reports[2]["seeded_live"]
+        stages = {}
+        for stage_name in ["noise", "surface", "carvers"]:
+            evidence = [r["stage_trace"].get(stage_name, {}) for r in reports]
+            # Carver trace names include the actual carving step.
+            if stage_name == "carvers":
+                keys = sorted(k for k in reports[0]["stage_trace"] if k.startswith("carvers_"))
+                evidence = [{k:r["stage_trace"].get(k,{}) for k in keys} for r in reports]
+                equal = bool(keys) and all(len(e[k])==64 for e in evidence for k in keys) and all(e==evidence[0] for e in evidence)
+            else:
+                equal = all(len(e)==64 for e in evidence) and all(e==evidence[0] for e in evidence)
+            stages[stage_name] = equal
+        summary = {"mode": mode, "shadow": shadow, "replacement": replace, "stages_equal": stages,
+                   "baseline_full_repeatable": reports[0]["terrain_sha256"]==reports[3]["terrain_sha256"],
+                   "full_equal": len({r["terrain_sha256"] for r in reports})==1,
+                   "baseline_median_ms": statistics.median([reports[0]["elapsed_ms"],reports[3]["elapsed_ms"]]),
+                   "replacement_ms": reports[2]["elapsed_ms"]}
+        (work / "seeded-live-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+        print("MTFE_SEEDED_LIVE_SUMMARY "+json.dumps(summary),flush=True)
+        if not shadow["verified"] or shadow["mismatches"] or not replace["replaced"] or not all(stages.values()):
+            raise RuntimeError("Seeded live early-stage gate failed")
+        # This gate certifies early-stage output only; full terrain remains independently gated.
     elif args.cache_verify:
         reports = []
         for i, (enabled, shadow) in enumerate([(False, False), (True, False), (True, True), (False, False)], 1):
@@ -160,12 +191,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off"):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
            "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
-           "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
+           "-Dmtfe.seededLive=" + seeded_mode, "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
            "-Dmtfe.verifyCache=" + str(shadow).lower(), "-Dmtfe.engineShadow=" + str(engine).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
@@ -200,6 +231,10 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         traces.setdefault(stage_name, {})[f"{x},{z}"] = digest
     if stage and (len(traces.get("noise", {})) != 64 or len(traces.get("final", {})) != 64):
         raise RuntimeError("Missing required stage trace snapshots")
+    live = re.search(r"MTFE_SEEDED_LIVE mode=(OFF|SHADOW|REPLACE) verified=(\d+) mismatches=(\d+) replaced=(\d+) fallbacks=(\d+) axisHits=(\d+) axisPreparations=(\d+)",content)
+    if not live or live[1] != seeded_mode.upper():
+        raise RuntimeError("Missing seeded live evidence")
+    live_report = dict(zip(("verified","mismatches","replaced","fallbacks","axis_hits","axis_preparations"),map(int,live.groups()[1:])))
     engine_report = None
     if engine:
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
@@ -229,7 +264,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "stage_trace": traces, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "stage_trace": traces, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)

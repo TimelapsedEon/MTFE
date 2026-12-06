@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [tectonic, c2me]
-        gate: [cache-verify, engine-shadow]
+        gate: [cache-verify, engine-shadow, seeded-live]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v5
@@ -43,6 +43,7 @@ jobs:
             build/headless/*/report*.json
             build/headless/*/ab-summary.json
             build/headless/*/verification-summary.json
+            build/headless/*/seeded-live-summary.json
             build/headless/*/mtfe-probe.jfr
             build/headless/*/console*.log
             build/headless/*/install.log

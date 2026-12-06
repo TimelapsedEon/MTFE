@@ -1,6 +1,10 @@
 package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
+import com.timelapsedeon.mtfe.engine.SeededLive;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import net.minecraft.world.level.levelgen.blending.Blender;
 import com.timelapsedeon.mtfe.diagnostics.StageTrace;
 import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.world.level.StructureManager;
@@ -21,6 +25,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(NoiseBasedChunkGenerator.class)
 abstract class NoiseGeneratorMixin {
     @Unique private static final ThreadLocal<NoiseTiming.Sample> mtfe$sample = new ThreadLocal<>();
+    @WrapMethod(method="doFill")
+    private ChunkAccess mtfe$seededScope(Blender blender,StructureManager structures,RandomState random,ChunkAccess chunk,int minCellY,int cellCountY,Operation<ChunkAccess> original) {
+        if(SeededLive.MODE==SeededLive.Mode.OFF) return original.call(blender,structures,random,chunk,minCellY,cellCountY);
+        try(var scope=SeededLive.enter()) { return original.call(blender,structures,random,chunk,minCellY,cellCountY); }
+    }
     @Inject(method = "doFill", at = @At("HEAD"))
     private void mtfe$begin(CallbackInfoReturnable<ChunkAccess> cir) {
         if (NoiseMemoization.ENABLED) NoiseMemoization.begin();

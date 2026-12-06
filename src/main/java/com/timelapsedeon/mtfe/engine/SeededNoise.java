@@ -63,6 +63,7 @@ public final class SeededNoise {
             return computed;
         }
         Counters counters() { return new Counters(hits, preparations); }
+        Counters drain() { var c=counters(); hits=preparations=0; return c; }
     }
     private static double lerp(double t, double a, double b) { return a + t * (b - a); }
     private static double corner(Octave octave, AxisData x, AxisData y, AxisData z, int dx, int dy, int dz) {
@@ -96,6 +97,7 @@ public final class SeededNoise {
             return octave.amplitude * value * octave.persistence;
         }
         Counters counters() { return x.counters().plus(y.counters()).plus(z.counters()); }
+        Counters drain() { return x.drain().plus(y.drain()).plus(z.drain()); }
     }
     public static final class Session implements FieldPlan.NoiseSampler {
         private final State state;
@@ -120,6 +122,12 @@ public final class SeededNoise {
             return (a+b)*state.factor;
         }
         public State state() { return state; }
+        public Counters drainCounters() {
+            Counters c=new Counters(0,0);
+            for(var o:first) c=c.plus(o.drain());
+            for(var o:second) c=c.plus(o.drain());
+            return c;
+        }
         public Counters counters() {
             Counters c = new Counters(0,0);
             for (OctaveEvaluator o : first) c = c.plus(o.counters());

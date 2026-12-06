@@ -27,7 +27,7 @@ public final class MTFE {
         LOGGER.info("MTFE diagnostics loaded; no terrain transformations. Noise timing enabled: {}", NoiseTiming.ENABLED);
     }
 
-    private void starting(ServerAboutToStartEvent event) { NoiseTiming.reset(); }
+    private void starting(ServerAboutToStartEvent event) { NoiseTiming.reset(); com.timelapsedeon.mtfe.engine.SeededLive.newEpoch(); }
 
     private void started(ServerStartedEvent event) {
         if (Boolean.getBoolean("mtfe.audit")) DensityAudit.log(event.getServer().getResourceManager());
@@ -37,6 +37,7 @@ public final class MTFE {
     private void stopped(ServerStoppedEvent event) {
         if (NoiseTiming.ENABLED) LOGGER.info("MTFE final noise timing: {}", NoiseTiming.report());
         NoiseTiming.reset();
+        com.timelapsedeon.mtfe.engine.SeededLive.newEpoch();
     }
 
     private void commands(RegisterCommandsEvent event) {

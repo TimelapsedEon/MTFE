@@ -1,6 +1,10 @@
 package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.optimization.ExactNoiseCache;
+import com.timelapsedeon.mtfe.engine.SeededLive;
+import com.timelapsedeon.mtfe.engine.SeededNoise;
+import com.timelapsedeon.mtfe.engine.MinecraftNoiseSnapshot;
+import org.spongepowered.asm.mixin.Unique;
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import org.spongepowered.asm.mixin.Mixin;
@@ -11,8 +15,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** Cache only complete NormalNoise results; no approximate coordinates or arithmetic changes. */
 @Mixin(NormalNoise.class)
 abstract class NormalNoiseMixin {
+    @Unique private volatile SeededNoise.State mtfe$seededState;
+    @Unique private volatile boolean mtfe$seededUnavailable;
+    @Unique private SeededNoise.State mtfe$state() {
+        var state=mtfe$seededState;
+        if(state!=null || mtfe$seededUnavailable) return state;
+        synchronized(this) {
+            if(mtfe$seededState==null && !mtfe$seededUnavailable) {
+                try { mtfe$seededState=MinecraftNoiseSnapshot.capture((NormalNoise)(Object)this); }
+                catch(ReflectiveOperationException | RuntimeException unsupported) { mtfe$seededUnavailable=true; }
+            }
+            return mtfe$seededState;
+        }
+    }
     @Inject(method = "getValue(DDD)D", at = @At("HEAD"), cancellable = true)
     private void mtfe$lookup(double x, double y, double z, CallbackInfoReturnable<Double> cir) {
+        if(SeededLive.MODE==SeededLive.Mode.REPLACE && SeededLive.active()) {
+            Double candidate=SeededLive.replace(mtfe$state(),x,y,z);
+            if(candidate!=null) { cir.setReturnValue(candidate); return; }
+        }
         if (!NoiseMemoization.ENABLED) return;
         ExactNoiseCache cache = NoiseMemoization.current();
         if (cache == null) return;
@@ -22,6 +43,7 @@ abstract class NormalNoiseMixin {
 
     @Inject(method = "getValue(DDD)D", at = @At("RETURN"))
     private void mtfe$store(double x, double y, double z, CallbackInfoReturnable<Double> cir) {
+        if(SeededLive.MODE==SeededLive.Mode.SHADOW && SeededLive.active()) SeededLive.verify(mtfe$state(),x,y,z,cir.getReturnValueD());
         if (!NoiseMemoization.ENABLED) return;
         ExactNoiseCache cache = NoiseMemoization.current();
         if (cache != null) {
