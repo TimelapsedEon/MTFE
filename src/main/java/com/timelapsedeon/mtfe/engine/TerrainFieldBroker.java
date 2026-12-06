@@ -4,7 +4,8 @@ import com.timelapsedeon.mtfe.optimization.ExactNoiseCache;
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
 import java.lang.ref.WeakReference;
 import java.util.*;
-import java.util.concurrent.atomic.LongAdder;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -40,10 +41,25 @@ public final class TerrainFieldBroker {
         if(mode.equals("shadow"))setMode(Mode.SHADOW);
         else if(mode.equals("on"))setMode(Mode.ON);
     }
+    /** Single writer per worker; opaque snapshot reads need no atomic RMW. */
+    private static final class Counter {
+        private static final VarHandle VALUE;
+        static {try{VALUE=MethodHandles.lookup().findVarHandle(Counter.class,"value",long.class);}
+            catch(ReflectiveOperationException e){throw new ExceptionInInitializerError(e);}}
+        private long value;
+        void increment(){VALUE.setOpaque(this,(long)VALUE.getOpaque(this)+1L);}
+        long sum(){return (long)VALUE.getOpaque(this);}
+        void add(long n){VALUE.setOpaque(this,(long)VALUE.getOpaque(this)+n);}
+    }
     private static final class Stats {
-        final LongAdder requests=new LongAdder(),localHits=new LongAdder(),sharedHits=new LongAdder(),
-            crossHits=new LongAdder(),nativeCalls=new LongAdder(),avoided=new LongAdder(),verified=new LongAdder(),mismatches=new LongAdder(),
-            bypassed=new LongAdder(),contended=new LongAdder();
+        final Counter requests=new Counter(),localHits=new Counter(),sharedHits=new Counter(),
+            crossHits=new Counter(),nativeCalls=new Counter(),avoided=new Counter(),verified=new Counter(),mismatches=new Counter(),
+            bypassed=new Counter(),contended=new Counter();
+        void add(Stats o){
+            requests.add(o.requests.sum());localHits.add(o.localHits.sum());sharedHits.add(o.sharedHits.sum());
+            crossHits.add(o.crossHits.sum());nativeCalls.add(o.nativeCalls.sum());avoided.add(o.avoided.sum());
+            verified.add(o.verified.sum());mismatches.add(o.mismatches.sum());bypassed.add(o.bypassed.sum());contended.add(o.contended.sum());
+        }
         String report(Consumer c){
             return "consumer="+c+" requests="+requests.sum()+" localHits="+localHits.sum()+" sharedHits="+sharedHits.sum()+
                 " crossHits="+crossHits.sum()+" nativeCalls="+nativeCalls.sum()+" avoided="+avoided.sum()+" verified="+verified.sum()+" mismatches="+mismatches.sum()+
@@ -57,20 +73,20 @@ public final class TerrainFieldBroker {
     }
     private static final class Session {
         final Mode mode;
-        final Stats[] stats=Arrays.stream(Consumer.values()).map(x->new Stats()).toArray(Stats[]::new);
-        final Stripe[] stripes=new Stripe[STRIPES];
+        final Stripe[] stripes=(streamsPresent||seedgenPresent)?new Stripe[STRIPES]:new Stripe[0];
         final List<Worker> workers=new ArrayList<>();
         volatile boolean failed;
-        Session(Mode mode){this.mode=mode;for(int i=0;i<STRIPES;i++)stripes[i]=new Stripe();}
+        Session(Mode mode){this.mode=mode;for(int i=0;i<stripes.length;i++)stripes[i]=new Stripe();}
         synchronized Worker admit(Consumer hint){
             if(workers.size()>=MAX_WORKERS)return null;
             var w=new Worker(this,hint);workers.add(w);return w;
         }
-        synchronized int workerCount(){return workers.size();}
+        synchronized List<Worker> snapshot(){return List.copyOf(workers);}
     }
     private static final class Worker {
         final Session session;
         final Consumer hint;
+        final Stats[] stats=Arrays.stream(Consumer.values()).map(x->new Stats()).toArray(Stats[]::new);
         final ExactNoiseCache local=new ExactNoiseCache(LOCAL_SLOTS);
         final byte[] ownerConsumer=new byte[LOCAL_SLOTS];
         long hitSequence;
@@ -132,7 +148,7 @@ public final class TerrainFieldBroker {
         var s=current;if(s==null||s.failed||!valid(x,y,z))return null;
         var w=worker(s);if(w==null)return null;
         var c=consumer(w);if(c==null)return null;
-        var stats=s.stats[c.ordinal()];stats.requests.increment();
+        var stats=w.stats[c.ordinal()];stats.requests.increment();
         if(!w.admit(c)){stats.bypassed.increment();return null;}
         int slot=w.local.slot(owner,x,y,z);
         boolean found=w.local.find(slot,owner,x,y,z);
@@ -140,7 +156,7 @@ public final class TerrainFieldBroker {
         if(found){
             value=w.local.value(slot);stats.localHits.increment();
             if(w.ownerConsumer[slot]!=c.ordinal())stats.crossHits.increment();
-        }else if(share(slot)){
+        }else if(s.stripes.length>0&&share(slot)){
             var sh=stripe(s,slot);
             if(sh.lock.tryLock())try{
                 int at=sh.cache.slot(owner,x,y,z);
@@ -164,7 +180,7 @@ public final class TerrainFieldBroker {
         var s=current;if(s==null||s.failed||!valid(x,y,z)||!Double.isFinite(actual))return;
         var w=worker(s);if(w==null)return;
         var c=consumer(w);if(c==null)return;
-        var stats=s.stats[c.ordinal()];stats.nativeCalls.increment();
+        var stats=w.stats[c.ordinal()];stats.nativeCalls.increment();
         if(w.cooldown[c.ordinal()]>0)return;
         int slot=w.local.slot(owner,x,y,z);
         if(w.local.contains(slot,owner,x,y,z)){
@@ -174,7 +190,7 @@ public final class TerrainFieldBroker {
             }
         }
         w.local.put(slot,owner,x,y,z,actual);w.ownerConsumer[slot]=(byte)c.ordinal();
-        if(share(slot)){
+        if(s.stripes.length>0&&share(slot)){
             var sh=stripe(s,slot);
             if(sh.lock.tryLock())try{
                 int at=sh.cache.slot(owner,x,y,z);
@@ -190,9 +206,13 @@ public final class TerrainFieldBroker {
         var s=current;
         if(s==null)return List.of("mode=OFF");
         List<String> lines=new ArrayList<>();
-        lines.add("mode="+s.mode+" failed="+s.failed+" workers="+s.workerCount()+" maxWorkers="+MAX_WORKERS+
-            " localSlots="+LOCAL_SLOTS+" sharedSlots="+(STRIPES*SHARED_SLOTS));
-        for(var c:Consumer.values())lines.add(s.stats[c.ordinal()].report(c));
+        var workers=s.snapshot();
+        lines.add("mode="+s.mode+" failed="+s.failed+" workers="+workers.size()+" maxWorkers="+MAX_WORKERS+
+            " localSlots="+LOCAL_SLOTS+" sharedSlots="+(s.stripes.length*SHARED_SLOTS));
+        for(var c:Consumer.values()){
+            var stats=new Stats();for(var w:workers)stats.add(w.stats[c.ordinal()]);
+            lines.add(stats.report(c));
+        }
         return lines;
     }
 }
