@@ -108,11 +108,7 @@ neoForge {
         }
     }
 
-    // Allows ordinary JUnit tests to run with the mod's Minecraft/NeoForge classpath.
-    unitTest {
-        enable()
-        testedMod = mods."${mod_id}"
-    }
+    // Diagnostics tests are plain JVM tests; do not launch FML or require Tectonic.
 }
 
 // Sets up a dependency configuration called 'localRuntime'.
@@ -126,6 +122,7 @@ configurations {
 dependencies {
     testImplementation platform('org.junit:junit-bom:5.11.4')
     testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'com.google.code.gson:gson:2.10.1'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 
     // Example optional mod dependency with JEI
