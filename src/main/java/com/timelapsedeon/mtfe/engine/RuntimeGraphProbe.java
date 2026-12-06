@@ -206,10 +206,15 @@ public final class RuntimeGraphProbe {
                     case "Ap2" -> binary(args);
                     case "RangeChoice" -> choice(args);
                     case "Spline" -> spline(args.get("spline"),0);
+                    case "BlendDensity" -> child(args,"input").map(n->new FieldPlan.ScalarMarker("unblended_density",n));
                     case "WeirdScaledSampler" -> weird(args);
                     // Blending, beardifier and unknown operations remain opaque.
                     default -> Optional.empty();
                 };
+            } else if(name.equals(VANILLA+"BlendAlpha") || name.equals(VANILLA+"BlendOffset")) {
+                // Only valid for the explicitly unblended SinglePointContext of this probe.
+                plan=Optional.of(new FieldPlan.ScalarMarker("unblended_"+name.substring(VANILLA.length()),
+                    constant(name.endsWith("BlendAlpha")?1.0:0.0)));
             } else if(name.equals("net.minecraft.world.level.levelgen.synth.BlendedNoise")) {
                 // Legacy blended noise is still native. The scalar leaf depends only on position.
                 plan=Optional.of(nativeLeaf(function,FieldPlan.XYZ));

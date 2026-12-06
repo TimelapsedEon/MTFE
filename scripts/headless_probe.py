@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--cache-verify", action="store_true")
     parser.add_argument("--engine-shadow", action="store_true")
     parser.add_argument("--seeded-live", action="store_true")
+    parser.add_argument("--slice-live", action="store_true")
     parser.add_argument("--opencl-shadow", action="store_true", help="Require FP64 OpenCL parity; software devices allowed for CI")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
@@ -100,6 +101,28 @@ def main():
         "enable-query=false\nenable-rcon=false\n")
     if args.engine_shadow:
         run_trial(work, mode, args.c2me, False, 0, True, engine=True, opencl=args.opencl_shadow)
+    elif args.slice_live:
+        reports = []
+        for i, slice_mode in enumerate(["off", "shadow", "replace"], 1):
+            world = work / "probe-world"
+            if world.exists():
+                shutil.rmtree(world)
+            reports.append(run_trial(work, mode, args.c2me, False, i, True, True, slice_mode=slice_mode))
+        shadow, replacement = reports[1]["slice_live"], reports[2]["slice_live"]
+        stages = {}
+        for name in ("noise","surface",*sorted(k for k in reports[0]["stage_trace"] if k.startswith("carvers_"))):
+            rows = [r["stage_trace"].get(name,{}) for r in reports]
+            stages[name] = all(len(x)==64 for x in rows) and all(x==rows[0] for x in rows)
+        summary = {"mode":mode,"shadow":shadow,"replacement":replacement,"stages_equal":stages,
+                   "baseline_ms":reports[0]["elapsed_ms"],"replacement_ms":reports[2]["elapsed_ms"]}
+        (work/"slice-live-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+        print("MTFE_SLICE_LIVE_SUMMARY "+json.dumps(summary),flush=True)
+        if not all(stages.values()) or not any(k.startswith("carvers_") for k in stages) or shadow["mismatches"] or replacement["position_errors"] or shadow["unavailable"] or replacement["unavailable"]:
+            raise RuntimeError("Native slice parity gate failed")
+        if not args.c2me and (not shadow["compared"] or not replacement["replaced"] or not shadow["dispatches"] or not replacement["dispatches"]):
+            raise RuntimeError("Native slice hook had no tested GPU work")
+        if args.c2me and not replacement["replaced"]:
+            print("MTFE_SLICE_C2ME_BYPASS: no eligible native leaf calls; C2ME remains authoritative",flush=True)
     elif args.seeded_live:
         reports = []
         for i, seeded_mode in enumerate(["off", "shadow", "replace", "off"], 1):
@@ -191,12 +214,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off"):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False, opencl=False, seeded_mode="off", slice_mode="off"):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
            "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
-           "-Dmtfe.seededLive=" + seeded_mode, "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
+           "-Dmtfe.sliceLive=" + slice_mode, "-Dmtfe.seededLive=" + seeded_mode, "-Dmtfe.openclShadow=" + str(opencl).lower(), "-Dmtfe.openclAllowCpu=" + str(opencl).lower(),
            "-Dmtfe.verifyCache=" + str(shadow).lower(), "-Dmtfe.engineShadow=" + str(engine).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
@@ -235,6 +258,11 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
     if not live or live[1] != seeded_mode.upper():
         raise RuntimeError("Missing seeded live evidence")
     live_report = dict(zip(("verified","mismatches","replaced","fallbacks","axis_hits","axis_preparations","memo_hits","memo_misses"),map(int,live.groups()[1:])))
+    sl = re.search(r"MTFE_SLICE_LIVE mode=(OFF|SHADOW|REPLACE) eligible=(\d+) columns=(\d+) compared=(\d+) mismatches=(\d+) replaced=(\d+) positionErrors=(\d+) fallbacks=(\d+) dispatches=(\d+) computed=(\d+) unavailable=(true|false)",content)
+    if not sl or sl[1]!=slice_mode.upper():
+        raise RuntimeError("Missing native slice evidence")
+    slice_report = dict(zip(("eligible","columns","compared","mismatches","replaced","position_errors","fallbacks","dispatches","computed"),map(int,sl.groups()[1:-1])))
+    slice_report["unavailable"]=sl[11]=="true"
     engine_report = None
     if engine:
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
@@ -273,7 +301,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "stage_trace": traces, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "stage_trace": traces, "slice_live": slice_report, "seeded_live": live_report, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
