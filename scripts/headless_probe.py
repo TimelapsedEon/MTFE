@@ -114,6 +114,16 @@ def main():
                    "baseline_full_repeatable": len({r["terrain_sha256"] for r in baseline}) == 1,
                    "shadow_verified": shadow["verified"], "shadow_mismatches": shadow["mismatches"],
                    "shadow_hits": shadow["cache_hits"], "trials": reports}
+        stage_names = sorted(set().union(*(r["stage_trace"].keys() for r in reports)))
+        comparisons = {}
+        for name in stage_names:
+            a, b = [r["stage_trace"].get(name, {}) for r in baseline]
+            keys = sorted(set(a) | set(b))
+            different = [key for key in keys if a.get(key) != b.get(key)]
+            comparisons[name] = {"baseline_observations": [len(a), len(b)], "baseline_changed": len(different),
+                                 "examples": different[:12],
+                                 "trial_counts": [len(r["stage_trace"].get(name, {})) for r in reports]}
+        summary["stage_trace_comparison"] = comparisons
         (work / "verification-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print("MTFE_VERIFY_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "trials"}), flush=True)
         if not summary["baseline_stage_repeatable"] or not stage_equal or shadow["mismatches"] or shadow["verified"] == 0 or shadow["verified"] != shadow["cache_hits"]:
@@ -183,6 +193,11 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         raise RuntimeError("Incomplete noise-stage fingerprint")
     if not verify_marker or (verify_marker[1] == "true") != shadow:
         raise RuntimeError("Missing shadow verification evidence")
+    traces = {}
+    for stage_name, x, z, digest in re.findall(r"MTFE_TRACE stage=(\w+) x=(-?\d+) z=(-?\d+) sha256=([0-9a-f]{64})", content):
+        traces.setdefault(stage_name, {})[f"{x},{z}"] = digest
+    if stage and (len(traces.get("noise", {})) != 64 or len(traces.get("final", {})) != 64):
+        raise RuntimeError("Missing required stage trace snapshots")
     engine_report = None
     if engine:
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
@@ -196,7 +211,7 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "stage_trace": traces, "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)

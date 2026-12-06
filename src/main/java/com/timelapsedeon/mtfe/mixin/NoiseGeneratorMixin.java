@@ -1,6 +1,13 @@
 package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
+import com.timelapsedeon.mtfe.diagnostics.StageTrace;
+import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import com.timelapsedeon.mtfe.diagnostics.NoiseStageFingerprint;
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -31,6 +38,17 @@ abstract class NoiseGeneratorMixin {
                 NoiseTiming.finish(sample);
             }
         }
-        if (NoiseStageFingerprint.ENABLED) NoiseStageFingerprint.capture(cir.getReturnValue());
+        if (NoiseStageFingerprint.ENABLED) {
+            NoiseStageFingerprint.capture(cir.getReturnValue());
+            StageTrace.capture("noise", cir.getReturnValue());
+        }
+    }
+    @Inject(method = "buildSurface(Lnet/minecraft/server/level/WorldGenRegion;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/levelgen/RandomState;Lnet/minecraft/world/level/chunk/ChunkAccess;)V", at = @At("RETURN"), require = 0)
+    private void mtfe$surface(WorldGenRegion region, StructureManager structures, RandomState random, ChunkAccess chunk, CallbackInfo ci) {
+        StageTrace.capture("surface", chunk);
+    }
+    @Inject(method = "applyCarvers", at = @At("RETURN"), require = 0)
+    private void mtfe$carvers(WorldGenRegion region, long seed, RandomState random, BiomeManager biomes, StructureManager structures, ChunkAccess chunk, GenerationStep.Carving step, CallbackInfo ci) {
+        if (NoiseStageFingerprint.ENABLED) StageTrace.capture("carvers_" + step.name(), chunk);
     }
 }

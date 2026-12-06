@@ -16,6 +16,7 @@ import java.util.*;
  */
 public final class RuntimeGraphProbe {
     private static final String VANILLA = "net.minecraft.world.level.levelgen.DensityFunctions$";
+    private static final String TECTONIC = "dev.worldgen.tectonic.worldgen.densityfunction.";
     private static final int MAX_NODES = 8192;
     private final IdentityHashMap<DensityFunction, Optional<FieldPlan.Node>> nodes = new IdentityHashMap<>();
     private final Set<DensityFunction> visiting = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -26,7 +27,11 @@ public final class RuntimeGraphProbe {
 
     public static void run(ServerLevel level) {
         var probe = new RuntimeGraphProbe();
-        NoiseRouter router = level.getChunkSource().randomState().router();
+        var randomState = level.getChunkSource().randomState();
+        NoiseRouter effective = randomState.router();
+        NoiseRouter router = ((SeededRouterAccess)(Object)randomState).mtfe$seededRouter();
+        if (router == null) router = effective;
+        MTFE.LOGGER.info("MTFE_ENGINE_ROUTER precompileCapture={}", router != effective);
         Map<String, DensityFunction> roots = new LinkedHashMap<>();
         roots.put("barrier", router.barrierNoise());
         roots.put("floodedness", router.fluidLevelFloodednessNoise());
@@ -98,7 +103,7 @@ public final class RuntimeGraphProbe {
         types.merge(name, 1, Integer::sum);
         Optional<FieldPlan.Node> plan = Optional.empty();
         try {
-            if (name.startsWith(VANILLA) && cls.isRecord()) {
+            if ((name.startsWith(VANILLA) || name.startsWith(TECTONIC)) && cls.isRecord()) {
                 Map<String, Object> args = new HashMap<>();
                 for (RecordComponent part : cls.getRecordComponents()) {
                     var accessor = part.getAccessor();
@@ -108,20 +113,26 @@ public final class RuntimeGraphProbe {
                     if (value instanceof DensityFunction child) lower(child);
                     else if (value instanceof Holder<?> h && h.value() instanceof DensityFunction child) lower(child);
                 }
-                plan = switch (name.substring(VANILLA.length())) {
+                plan = name.startsWith(TECTONIC) ? tectonic(name.substring(TECTONIC.length()), args) : switch (name.substring(VANILLA.length())) {
                     case "Constant" -> Optional.of(new FieldPlan.Constant(number(args, "value")));
                     case "YClampedGradient" -> Optional.of(nativeLeaf(function, FieldPlan.Y));
                     // The seeded NormalNoise itself remains a native Java leaf in this milestone.
-                    case "Noise", "Shift", "ShiftA", "ShiftB" -> Optional.of(nativeLeaf(function, FieldPlan.XYZ));
+                    case "Noise" -> noise(args, false);
+                    case "ShiftedNoise" -> noise(args, true);
+                    case "Shift" -> Optional.of(nativeLeaf(function, FieldPlan.XYZ));
+                    case "ShiftA", "ShiftB" -> Optional.of(nativeLeaf(function, FieldPlan.X | FieldPlan.Z));
                     case "HolderHolder" -> {
                         Object h = args.get("function");
                         yield h instanceof Holder<?> holder && holder.value() instanceof DensityFunction child
                                 ? lower(child) : Optional.empty();
                     }
                     case "Mapped" -> unary(args);
+                    case "MulOrAdd" -> linear(args);
+                    case "Clamp" -> child(args, "input").map(n -> new FieldPlan.Clamp(n, constant(number(args, "minValue")), constant(number(args, "maxValue")), false));
+                    case "Marker" -> child(args, "wrapped").map(n -> new FieldPlan.ScalarMarker(String.valueOf(args.get("type")), n));
                     case "Ap2" -> binary(args);
                     case "RangeChoice" -> choice(args);
-                    // Marker, spline, blend, beardifier, unknown and modded nodes are not lowered.
+                    // Spline internals, blend, beardifier and unknown operations remain opaque.
                     default -> Optional.empty();
                 };
             }
@@ -151,6 +162,10 @@ public final class RuntimeGraphProbe {
         FieldPlan.UnaryOp op = switch (e.name()) {
             case "ABS" -> FieldPlan.UnaryOp.ABS;
             case "SQUARE" -> FieldPlan.UnaryOp.SQUARE;
+            case "CUBE" -> FieldPlan.UnaryOp.CUBE;
+            case "HALF_NEGATIVE" -> FieldPlan.UnaryOp.HALF_NEGATIVE;
+            case "QUARTER_NEGATIVE" -> FieldPlan.UnaryOp.QUARTER_NEGATIVE;
+            case "SQUEEZE" -> FieldPlan.UnaryOp.SQUEEZE;
             default -> null;
         };
         return op == null ? Optional.empty() : Optional.of(new FieldPlan.Unary(op, input.orElseThrow()));
@@ -161,9 +176,61 @@ public final class RuntimeGraphProbe {
         FieldPlan.BinaryOp op = switch (e.name()) {
             case "ADD" -> FieldPlan.BinaryOp.ADD;
             case "MUL" -> FieldPlan.BinaryOp.MULTIPLY_ZERO_SHORT_CIRCUIT;
+            // Native MIN/MAX may skip a branch using bounds, so do not lower until
+            // exact short-circuit semantics are modeled.
             default -> null;
         };
         return op == null ? Optional.empty() : Optional.of(new FieldPlan.Binary(op, a.orElseThrow(), b.orElseThrow()));
+    }
+    private static FieldPlan.Constant constant(double v) { return new FieldPlan.Constant(v); }
+    private static FieldPlan.Node add(FieldPlan.Node a, FieldPlan.Node b) { return new FieldPlan.Binary(FieldPlan.BinaryOp.ADD, a, b); }
+    private static FieldPlan.Node mul(FieldPlan.Node a, FieldPlan.Node b) { return new FieldPlan.Binary(FieldPlan.BinaryOp.MULTIPLY, a, b); }
+    private static FieldPlan.Node scaled(int axis, double scale) { return mul(new FieldPlan.Axis(axis), constant(scale)); }
+
+    private Optional<FieldPlan.Node> linear(Map<String, Object> args) {
+        var input = child(args, "input");
+        if (!(args.get("specificType") instanceof Enum<?> e) || input.isEmpty()) return Optional.empty();
+        var value = constant(number(args, "argument"));
+        return switch (e.name()) {
+            case "ADD" -> Optional.of(add(input.orElseThrow(), value));
+            case "MUL" -> Optional.of(mul(input.orElseThrow(), value));
+            default -> Optional.empty();
+        };
+    }
+    private Optional<FieldPlan.Node> noise(Map<String, Object> args, boolean shifted) {
+        if (!(args.get("noise") instanceof DensityFunction.NoiseHolder h) || h.noise() == null) return Optional.empty();
+        double xz = number(args, "xzScale"), y = number(args, "yScale");
+        FieldPlan.Node nx = scaled(FieldPlan.X, xz), ny = scaled(FieldPlan.Y, y), nz = scaled(FieldPlan.Z, xz);
+        if (shifted) {
+            var sx = child(args, "shiftX"); var sy = child(args, "shiftY"); var sz = child(args, "shiftZ");
+            if (sx.isEmpty() || sy.isEmpty() || sz.isEmpty()) return Optional.empty();
+            nx = add(nx, sx.orElseThrow()); ny = add(ny, sy.orElseThrow()); nz = add(nz, sz.orElseThrow());
+        }
+        return Optional.of(new FieldPlan.NoiseSample(nx, ny, nz, h::getValue));
+    }
+    /** Explicit adapters for audited Tectonic record types. Shadow-only until versioned parity gates pass. */
+    private Optional<FieldPlan.Node> tectonic(String type, Map<String, Object> args) {
+        return switch (type) {
+            case "ConfigConstant" -> Optional.of(constant(number(args, "value")));
+            case "Invert" -> child(args, "input").map(n -> new FieldPlan.Unary(FieldPlan.UnaryOp.RECIPROCAL, n));
+            case "ConfigClamp" -> {
+                var n = child(args, "input"); var lo = child(args, "min"); var hi = child(args, "max");
+                if (n.isEmpty() || lo.isEmpty() || hi.isEmpty()) yield Optional.empty();
+                yield Optional.of(new FieldPlan.Clamp(n.orElseThrow(), lo.orElseThrow(), hi.orElseThrow(), true));
+            }
+            case "ConfigNoise" -> {
+                if (!(args.get("noise") instanceof DensityFunction.NoiseHolder h) || h.noise() == null) yield Optional.empty();
+                var sx = child(args, "shiftX"); var sz = child(args, "shiftZ");
+                if (sx.isEmpty() || sz.isEmpty() || !(args.get("smootherScaling") instanceof Boolean smooth)) yield Optional.empty();
+                var scale = constant(number(args, "scale"));
+                var x = new FieldPlan.Axis(FieldPlan.X); var z = new FieldPlan.Axis(FieldPlan.Z);
+                var nx = smooth ? mul(add(x, sx.orElseThrow()), scale) : add(mul(x, scale), sx.orElseThrow());
+                var nz = smooth ? mul(add(z, sz.orElseThrow()), scale) : add(mul(z, scale), sz.orElseThrow());
+                var sample = new FieldPlan.NoiseSample(nx, constant(0.0), nz, h::getValue);
+                yield Optional.of(add(mul(sample, constant(number(args, "multiplier"))), constant(number(args, "offset"))));
+            }
+            default -> Optional.empty();
+        };
     }
     private Optional<FieldPlan.Node> choice(Map<String, Object> args) {
         var input = child(args, "input"); var yes = child(args, "whenInRange"); var no = child(args, "whenOutOfRange");

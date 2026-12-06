@@ -48,4 +48,21 @@ class FieldPlanTest {
         assertThrows(IllegalArgumentException.class, () -> evaluate(List.of(new Constant(0)),
                 java.util.Collections.nCopies(MAX_BATCH + 1, new Point(0, 0, 0))));
     }
+    @Test void explicitCoordinatesAndMarkerPreserveScalarSemantics() {
+        var count = new AtomicInteger();
+        var x = new Axis(X);
+        var z = new Axis(Z);
+        var noise = new NoiseSample(x, new Constant(0), z, (a,b,c) -> { count.incrementAndGet(); return a + c; });
+        var marker = new ScalarMarker("interpolated", noise);
+        var res = evaluate(List.of(marker), List.of(new Point(4, 0, 8), new Point(4, 16, 8)));
+        assertArrayEquals(new double[]{12,12}, res.values()[0]);
+        assertEquals(1, count.get());
+    }
+    @Test void dynamicClampAndReciprocalKeepSemantics() {
+        var inverse = new Unary(UnaryOp.RECIPROCAL, new Constant(-0.0));
+        var clamped = new Clamp(inverse, new Constant(-2.0), new Constant(3.0), true);
+        var v = evaluate(List.of(inverse, clamped), List.of(new Point(0,0,0))).values();
+        assertEquals(Double.NEGATIVE_INFINITY, v[0][0]);
+        assertEquals(-2.0, v[1][0]);
+    }
 }

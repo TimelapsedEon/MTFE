@@ -18,7 +18,7 @@ public final class FieldPlan {
         }
     }
     @FunctionalInterface public interface Sampler { double sample(Point p); }
-    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice {
+    public sealed interface Node permits Constant, Leaf, Unary, Binary, Choice, Axis, NoiseSample, ScalarMarker, Clamp {
         int axes();
     }
     public record Constant(double value) implements Node {
@@ -32,12 +32,29 @@ public final class FieldPlan {
             if ((axes & ~XYZ) != 0) throw new IllegalArgumentException("Invalid axes");
         }
     }
-    public enum UnaryOp { ABS, SQUARE }
+    public record Axis(int axes) implements Node {
+        public Axis { if (axes != X && axes != Y && axes != Z) throw new IllegalArgumentException("Expected one axis"); }
+    }
+    @FunctionalInterface public interface NoiseSampler { double sample(double x, double y, double z); }
+    public record NoiseSample(Node x, Node y, Node z, NoiseSampler sampler) implements Node {
+        public NoiseSample { Objects.requireNonNull(x); Objects.requireNonNull(y); Objects.requireNonNull(z); Objects.requireNonNull(sampler); }
+        public int axes() { return x.axes() | y.axes() | z.axes(); }
+    }
+    /** Raw single-point semantics only. A live backend must implement the named marker's chunk context. */
+    public record ScalarMarker(String kind, Node wrapped) implements Node {
+        public ScalarMarker { Objects.requireNonNull(kind); Objects.requireNonNull(wrapped); }
+        public int axes() { return wrapped.axes(); }
+    }
+    public record Clamp(Node input, Node min, Node max, boolean mathMinMax) implements Node {
+        public Clamp { Objects.requireNonNull(input); Objects.requireNonNull(min); Objects.requireNonNull(max); }
+        public int axes() { return input.axes() | min.axes() | max.axes(); }
+    }
+    public enum UnaryOp { ABS, SQUARE, CUBE, HALF_NEGATIVE, QUARTER_NEGATIVE, SQUEEZE, RECIPROCAL }
     public record Unary(UnaryOp op, Node input) implements Node {
         public Unary { Objects.requireNonNull(op); Objects.requireNonNull(input); }
         public int axes() { return input.axes(); }
     }
-    public enum BinaryOp { ADD, MULTIPLY_ZERO_SHORT_CIRCUIT, MULTIPLY }
+    public enum BinaryOp { ADD, MULTIPLY_ZERO_SHORT_CIRCUIT, MULTIPLY, MIN, MAX }
     public record Binary(BinaryOp op, Node left, Node right) implements Node {
         public Binary { Objects.requireNonNull(op); Objects.requireNonNull(left); Objects.requireNonNull(right); }
         public int axes() { return left.axes() | right.axes(); }
@@ -65,20 +82,42 @@ public final class FieldPlan {
     }
     private static final class Session {
         private final IdentityHashMap<Node, Map<Point, Double>> memo = new IdentityHashMap<>();
+        private static final int MAX_MEMO_ENTRIES = 262144;
+        private final IdentityHashMap<Node, Integer> axisMasks = new IdentityHashMap<>();
+        private int entries;
         private long hits, evaluations, leafCalls;
         double eval(Node node, Point point) {
             if (node instanceof Constant c) return c.value();
+            if (node instanceof Axis axis) return switch (axis.axes()) { case X -> point.x(); case Y -> point.y(); default -> point.z(); };
             Map<Point, Double> cache = memo.computeIfAbsent(node, ignored -> new HashMap<>());
-            Point key = point.project(node.axes());
+            Point key = point.project(axisMasks.computeIfAbsent(node, Node::axes));
             Double known = cache.get(key);
             if (known != null) { hits++; return known; }
             evaluations++;
             double value = switch (node) {
                 case Constant c -> c.value();
+                case Axis axis -> throw new AssertionError("Axis handled above");
+                case NoiseSample n -> { leafCalls++; yield n.sampler().sample(eval(n.x(), point), eval(n.y(), point), eval(n.z(), point)); }
+                case ScalarMarker m -> eval(m.wrapped(), point);
+                case Clamp c -> {
+                    double v = eval(c.input(), point), lo = eval(c.min(), point), hi = eval(c.max(), point);
+                    yield c.mathMinMax() ? Math.min(Math.max(v, lo), hi) : (v < lo ? lo : Math.min(v, hi));
+                }
                 case Leaf l -> { leafCalls++; yield l.sampler().sample(point); }
                 case Unary u -> {
                     double v = eval(u.input(), point);
-                    yield switch (u.op()) { case ABS -> Math.abs(v); case SQUARE -> v * v; };
+                    yield switch (u.op()) {
+                        case ABS -> Math.abs(v);
+                        case SQUARE -> v * v;
+                        case CUBE -> v * v * v;
+                        case HALF_NEGATIVE -> v > 0.0 ? v : v * 0.5;
+                        case QUARTER_NEGATIVE -> v > 0.0 ? v : v * 0.25;
+                        case RECIPROCAL -> 1.0 / v;
+                        case SQUEEZE -> {
+                            double d = v < -1.0 ? -1.0 : Math.min(v, 1.0);
+                            yield d / 2.0 - d * d * d / 24.0;
+                        }
+                    };
                 }
                 case Binary b -> {
                     double left = eval(b.left(), point);
@@ -86,6 +125,8 @@ public final class FieldPlan {
                         case ADD -> left + eval(b.right(), point);
                         case MULTIPLY -> left * eval(b.right(), point);
                         case MULTIPLY_ZERO_SHORT_CIRCUIT -> left == 0.0 ? 0.0 : left * eval(b.right(), point);
+                        case MIN -> Math.min(left, eval(b.right(), point));
+                        case MAX -> Math.max(left, eval(b.right(), point));
                     };
                 }
                 case Choice c -> {
@@ -93,7 +134,7 @@ public final class FieldPlan {
                     yield eval(v >= c.minInclusive() && v < c.maxExclusive() ? c.inside() : c.outside(), point);
                 }
             };
-            cache.put(key, value);
+            if (entries < MAX_MEMO_ENTRIES) { cache.put(key, value); entries++; }
             return value;
         }
     }
