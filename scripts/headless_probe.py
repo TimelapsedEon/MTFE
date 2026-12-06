@@ -203,7 +203,11 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
         if not marker:
             raise RuntimeError("Missing engine shadow evidence")
+        seeded_marker = re.search(r"MTFE_SEEDED_NOISE_RESULT states=(\d+) verified=(\d+) mismatches=(\d+) axisHits=(\d+) axisPreparations=(\d+)", content)
+        if not seeded_marker or int(seeded_marker[1]) == 0 or int(seeded_marker[2]) == 0 or int(seeded_marker[3]) != 0 or int(seeded_marker[4]) == 0:
+            raise RuntimeError("Seeded noise parity gate failed")
         engine_report = dict(zip(("roots", "translated_roots", "nodes", "translated_nodes", "errors", "verified", "mismatches", "hits", "evaluations", "leaf_calls"), map(int, marker.groups())))
+        engine_report["seeded_noise"] = dict(zip(("states","verified","mismatches","axis_hits","axis_preparations"),map(int,seeded_marker.groups())))
         if engine_report["roots"] != 15 or not engine_report["verified"] or engine_report["errors"] or engine_report["mismatches"]:
             raise RuntimeError("Engine shadow gate failed")
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]

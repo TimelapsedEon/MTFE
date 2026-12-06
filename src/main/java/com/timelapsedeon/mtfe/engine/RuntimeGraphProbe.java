@@ -5,6 +5,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseRouter;
+import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import java.lang.reflect.RecordComponent;
 import java.util.*;
 
@@ -23,15 +24,12 @@ public final class RuntimeGraphProbe {
     private final Map<String, Integer> types = new TreeMap<>();
     private final Map<String, Integer> opaque = new TreeMap<>();
     private int errors;
+    private final IdentityHashMap<NormalNoise, SeededNoise.Session> seeded = new IdentityHashMap<>();
     private RuntimeGraphProbe() {}
 
     public static void run(ServerLevel level) {
         var probe = new RuntimeGraphProbe();
-        var randomState = level.getChunkSource().randomState();
-        NoiseRouter effective = randomState.router();
-        NoiseRouter router = ((SeededRouterAccess)(Object)randomState).mtfe$seededRouter();
-        if (router == null) router = effective;
-        MTFE.LOGGER.info("MTFE_ENGINE_ROUTER precompileCapture={}", router != effective);
+        NoiseRouter router = RouterSource.original(level.getChunkSource().randomState().router());
         Map<String, DensityFunction> roots = new LinkedHashMap<>();
         roots.put("barrier", router.barrierNoise());
         roots.put("floodedness", router.fluidLevelFloodednessNoise());
@@ -61,6 +59,7 @@ public final class RuntimeGraphProbe {
             for (int z : new int[]{-17, 0, 16, 1024})
                 for (int y : new int[]{-64, -1, 0, 63, 319}) points.add(new FieldPlan.Point(x, y, z));
         points.addAll(List.copyOf(points));
+        probe.verifySeededNoise();
         var eligible = probe.nodes.entrySet().stream().filter(e -> e.getValue().isPresent()).toList();
         long verified = 0, mismatches = 0, hits = 0, evaluations = 0, leafCalls = 0;
         for (int offset = 0; offset < eligible.size(); offset += 8) {
@@ -110,6 +109,7 @@ public final class RuntimeGraphProbe {
                     if (!accessor.trySetAccessible()) throw new IllegalAccessException(part.getName());
                     Object value = accessor.invoke(function);
                     args.put(part.getName(), value);
+                    if (value instanceof DensityFunction.NoiseHolder noiseHolder && noiseHolder.noise() != null) snapshot(noiseHolder);
                     if (value instanceof DensityFunction child) lower(child);
                     else if (value instanceof Holder<?> h && h.value() instanceof DensityFunction child) lower(child);
                 }
@@ -145,6 +145,43 @@ public final class RuntimeGraphProbe {
         if (plan.isEmpty()) opaque.merge(name, 1, Integer::sum);
         nodes.put(function, plan);
         return plan;
+    }
+    private SeededNoise.Session snapshot(DensityFunction.NoiseHolder holder) {
+        return seeded.computeIfAbsent(holder.noise(), noise -> {
+            try { return new SeededNoise.Session(MinecraftNoiseSnapshot.capture(noise), 64); }
+            catch (ReflectiveOperationException e) { throw new IllegalStateException("Cannot capture seeded noise", e); }
+        });
+    }
+    private void verifySeededNoise() {
+        long verified = 0, mismatches = 0, hits = 0, preparations = 0;
+        var random = new SplittableRandom(0x4d544645L);
+        for (var entry : seeded.entrySet()) {
+            var nativeNoise = entry.getKey();
+            var engine = entry.getValue();
+            for (int i=0;i<2048;i++) {
+                double x, y, z;
+                if (i<1536) {
+                    x = (i / 128) * 4.0 - 24.0;
+                    y = (i % 32) * 8.0 - 64.0;
+                    z = ((i / 32) % 4) * 4.0;
+                } else {
+                    x = random.nextDouble(-30000000,30000000);
+                    y = random.nextDouble(-1024,1024);
+                    z = random.nextDouble(-30000000,30000000);
+                }
+                double expected = nativeNoise.getValue(x,y,z);
+                double actual = engine.sample(x,y,z);
+                verified++;
+                if (Double.doubleToRawLongBits(expected) != Double.doubleToRawLongBits(actual)) {
+                    if (mismatches++ < 10) MTFE.LOGGER.error("MTFE_SEEDED_NOISE_MISMATCH x={} y={} z={} expected={} actual={}",x,y,z,expected,actual);
+                }
+            }
+            var c = engine.counters();
+            hits += c.hits(); preparations += c.preparations();
+        }
+        MTFE.LOGGER.info("MTFE_SEEDED_NOISE_RESULT states={} verified={} mismatches={} axisHits={} axisPreparations={}",
+                seeded.size(), verified, mismatches, hits, preparations);
+        if (verified == 0 || mismatches != 0 || hits == 0) throw new IllegalStateException("Seeded noise parity gate failed");
     }
     private static FieldPlan.Leaf nativeLeaf(DensityFunction f, int axes) {
         return new FieldPlan.Leaf(f.getClass().getName(), axes,
@@ -206,7 +243,7 @@ public final class RuntimeGraphProbe {
             if (sx.isEmpty() || sy.isEmpty() || sz.isEmpty()) return Optional.empty();
             nx = add(nx, sx.orElseThrow()); ny = add(ny, sy.orElseThrow()); nz = add(nz, sz.orElseThrow());
         }
-        return Optional.of(new FieldPlan.NoiseSample(nx, ny, nz, h::getValue));
+        return Optional.of(new FieldPlan.NoiseSample(nx, ny, nz, snapshot(h)));
     }
     /** Explicit adapters for audited Tectonic record types. Shadow-only until versioned parity gates pass. */
     private Optional<FieldPlan.Node> tectonic(String type, Map<String, Object> args) {
