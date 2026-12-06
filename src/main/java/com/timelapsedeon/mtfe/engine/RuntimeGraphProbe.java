@@ -88,6 +88,27 @@ public final class RuntimeGraphProbe {
                 roots.size(), translatedRoots, probe.nodes.size(), eligible.size(), probe.errors, verified, mismatches, hits, evaluations, leafCalls);
         if (eligible.isEmpty() || verified == 0 || mismatches != 0 || probe.errors != 0)
             throw new IllegalStateException("Engine scalar shadow gate failed");
+        probe.verifyRegional(roots);
+    }
+
+    private void verifyRegional(Map<String,DensityFunction> roots) {
+        var chunks=new ArrayList<RegionalLattice.Chunk>();
+        for(int x=-2;x<2;x++) for(int z=-2;z<2;z++) chunks.add(new RegionalLattice.Chunk(x,z));
+        // Standard Overworld shape used as a diagnostic fixture, not assumed for other worlds.
+        var region=new RegionalLattice(chunks,4,-64,384,8);
+        var supported=roots.values().stream().filter(f->nodes.get(f).isPresent()).toList();
+        var result=region.evaluate(supported.stream().map(f->nodes.get(f).orElseThrow()).toList());
+        long verified=0,mismatches=0;
+        for(int i=0;i<supported.size();i++) for(int j=0;j<region.pointCount();j++) {
+            var p=region.point(j);
+            double expected=supported.get(i).compute(new DensityFunction.SinglePointContext(p.x(),p.y(),p.z()));
+            if(Double.doubleToRawLongBits(expected)!=Double.doubleToRawLongBits(result.fields()[i][j])) mismatches++;
+            verified++;
+        }
+        MTFE.LOGGER.info("MTFE_REGION_RESULT chunks={} independent={} unique={} roots={} verified={} mismatches={} leafCalls={}",
+            chunks.size(),region.independentPoints(),region.pointCount(),supported.size(),verified,mismatches,result.stats().nativeLeafCalls());
+        if(verified==0 || mismatches!=0 || region.pointCount()>=region.independentPoints())
+            throw new IllegalStateException("Regional lattice shadow gate failed");
     }
 
     private Optional<FieldPlan.Node> lower(DensityFunction function) {
@@ -263,7 +284,7 @@ public final class RuntimeGraphProbe {
                 var x = new FieldPlan.Axis(FieldPlan.X); var z = new FieldPlan.Axis(FieldPlan.Z);
                 var nx = smooth ? mul(add(x, sx.orElseThrow()), scale) : add(mul(x, scale), sx.orElseThrow());
                 var nz = smooth ? mul(add(z, sz.orElseThrow()), scale) : add(mul(z, scale), sz.orElseThrow());
-                var sample = new FieldPlan.NoiseSample(nx, constant(0.0), nz, h::getValue);
+                var sample = new FieldPlan.NoiseSample(nx, constant(0.0), nz, snapshot(h));
                 yield Optional.of(add(mul(sample, constant(number(args, "multiplier"))), constant(number(args, "offset"))));
             }
             default -> Optional.empty();

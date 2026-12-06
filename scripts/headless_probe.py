@@ -207,6 +207,13 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         if not seeded_marker or int(seeded_marker[1]) == 0 or int(seeded_marker[2]) == 0 or int(seeded_marker[3]) != 0 or int(seeded_marker[4]) == 0:
             raise RuntimeError("Seeded noise parity gate failed")
         engine_report = dict(zip(("roots", "translated_roots", "nodes", "translated_nodes", "errors", "verified", "mismatches", "hits", "evaluations", "leaf_calls"), map(int, marker.groups())))
+        regional = re.search(r"MTFE_REGION_RESULT chunks=(\d+) independent=(\d+) unique=(\d+) roots=(\d+) verified=(\d+) mismatches=(\d+) leafCalls=(\d+)", content)
+        if not regional:
+            raise RuntimeError("Missing regional lattice evidence")
+        region = dict(zip(("chunks","independent","unique","roots","verified","mismatches","leaf_calls"),map(int,regional.groups())))
+        if region["chunks"] != 16 or region["independent"] != 19600 or region["unique"] != 14161 or region["verified"] != region["roots"] * region["unique"] or not region["roots"] or region["mismatches"]:
+            raise RuntimeError("Regional lattice parity gate failed")
+        engine_report["region"] = region
         engine_report["seeded_noise"] = dict(zip(("states","verified","mismatches","axis_hits","axis_preparations"),map(int,seeded_marker.groups())))
         if engine_report["roots"] != 15 or not engine_report["verified"] or engine_report["errors"] or engine_report["mismatches"]:
             raise RuntimeError("Engine shadow gate failed")
