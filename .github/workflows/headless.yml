@@ -24,9 +24,9 @@ jobs:
       - name: Run isolated production server
         run: |
           if [ "${{ matrix.mode }}" = c2me ]; then
-            python3 scripts/headless_probe.py --accept-eula --cache-ab --c2me
+            python3 scripts/headless_probe.py --accept-eula --cache-verify --c2me
           else
-            python3 scripts/headless_probe.py --accept-eula --cache-ab
+            python3 scripts/headless_probe.py --accept-eula --cache-verify
           fi
       - name: Upload probe evidence
         if: always()
@@ -36,6 +36,7 @@ jobs:
           path: |
             build/headless/*/report*.json
             build/headless/*/ab-summary.json
+            build/headless/*/verification-summary.json
             build/headless/*/mtfe-probe.jfr
             build/headless/*/console*.log
             build/headless/*/install.log

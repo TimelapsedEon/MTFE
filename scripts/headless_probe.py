@@ -67,6 +67,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--c2me", action="store_true")
     parser.add_argument("--cache-ab", action="store_true")
+    parser.add_argument("--cache-verify", action="store_true")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     mode = "c2me" if args.c2me else "tectonic"
@@ -94,7 +95,27 @@ def main():
         "level-seed=39172641\nlevel-name=probe-world\nview-distance=3\nsimulation-distance=3\n"
         "max-tick-time=-1\nserver-ip=127.0.0.1\nserver-port=25565\n"
         "enable-query=false\nenable-rcon=false\n")
-    if args.cache_ab:
+    if args.cache_verify:
+        reports = []
+        for i, (enabled, shadow) in enumerate([(False, False), (True, False), (True, True), (False, False)], 1):
+            world = work / "probe-world"
+            if world.exists():
+                shutil.rmtree(world)
+            reports.append(run_trial(work, mode, args.c2me, enabled, i, True, True, shadow))
+        baseline = [r for r in reports if not r["cache_enabled"]]
+        stage_equal = len({r["stage_sha256"] for r in reports}) == 1
+        full_equal = len({r["terrain_sha256"] for r in reports}) == 1
+        shadow = next(r for r in reports if r["shadow"])
+        summary = {"mode": mode, "stage_equal": stage_equal, "full_equal": full_equal,
+                   "baseline_stage_repeatable": len({r["stage_sha256"] for r in baseline}) == 1,
+                   "baseline_full_repeatable": len({r["terrain_sha256"] for r in baseline}) == 1,
+                   "shadow_verified": shadow["verified"], "shadow_mismatches": shadow["mismatches"],
+                   "shadow_hits": shadow["cache_hits"], "trials": reports}
+        (work / "verification-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print("MTFE_VERIFY_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "trials"}), flush=True)
+        if not stage_equal or not full_equal or shadow["mismatches"] or shadow["verified"] == 0 or shadow["verified"] != shadow["cache_hits"]:
+            raise RuntimeError("Verification gate failed; keep experimental cache disabled")
+    elif args.cache_ab:
         reports = []
         for i, enabled in enumerate([False, True, True, False], 1):
             # New JVM and world for each trial. No changes to mod configuration.
@@ -121,11 +142,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
-           "-Dmtfe.abTrial=" + str(ab).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
+           "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
+           "-Dmtfe.verifyCache=" + str(shadow).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
         with logpath.open("w") as log:
@@ -148,11 +170,18 @@ def run_trial(work, mode, c2me, enabled, trial, ab):
     if not cache or not terrain or (cache[1] == "true") != enabled:
         raise RuntimeError("Missing cache or terrain evidence")
     hits, misses = map(int, cache.groups()[1:])
+    stage_marker = re.search(r"MTFE_NOISE_STAGE chunks=(\d+) duplicates=(\d+) sha256=([0-9a-f]{64})", content)
+    verify_marker = re.search(r"MTFE_CACHE_VERIFY enabled=(true|false) verified=(\d+) mismatches=(\d+)", content)
+    if stage and (not stage_marker or int(stage_marker[1]) != 64 or int(stage_marker[2]) != 0):
+        raise RuntimeError("Incomplete noise-stage fingerprint")
+    if not verify_marker or (verify_marker[1] == "true") != shadow:
+        raise RuntimeError("Missing shadow verification evidence")
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
     report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
-              "terrain_sha256": terrain[1],
+              "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
+              "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)

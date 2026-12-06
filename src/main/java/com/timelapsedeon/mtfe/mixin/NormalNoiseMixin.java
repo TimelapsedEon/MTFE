@@ -17,13 +17,17 @@ abstract class NormalNoiseMixin {
         ExactNoiseCache cache = NoiseMemoization.current();
         if (cache == null) return;
         int slot = cache.slot(this, x, y, z);
-        if (cache.find(slot, this, x, y, z)) cir.setReturnValue(cache.value(slot));
+        if (cache.find(slot, this, x, y, z) && !NoiseMemoization.VERIFY) cir.setReturnValue(cache.value(slot));
     }
 
     @Inject(method = "getValue(DDD)D", at = @At("RETURN"))
     private void mtfe$store(double x, double y, double z, CallbackInfoReturnable<Double> cir) {
         if (!NoiseMemoization.ENABLED) return;
         ExactNoiseCache cache = NoiseMemoization.current();
-        if (cache != null) cache.put(cache.slot(this, x, y, z), this, x, y, z, cir.getReturnValueD());
+        if (cache != null) {
+            int slot = cache.slot(this, x, y, z);
+            if (NoiseMemoization.VERIFY) cache.verify(slot, this, x, y, z, cir.getReturnValueD());
+            cache.put(slot, this, x, y, z, cir.getReturnValueD());
+        }
     }
 }

@@ -10,7 +10,7 @@ public final class ExactNoiseCache {
     private final long[] xs, ys, zs;
     private final double[] values;
     private final int mask;
-    private long hits, misses;
+    private long hits, misses, verified, mismatches;
 
     public ExactNoiseCache(int capacity) {
         if (capacity < 1 || Integer.bitCount(capacity) != 1)
@@ -36,13 +36,24 @@ public final class ExactNoiseCache {
     }
 
     public boolean find(int slot, Object owner, double x, double y, double z) {
-        boolean hit = owners[slot] == owner
-            && xs[slot] == Double.doubleToRawLongBits(x)
-            && ys[slot] == Double.doubleToRawLongBits(y)
-            && zs[slot] == Double.doubleToRawLongBits(z);
+        boolean hit = matches(slot, owner, x, y, z);
         if (hit) hits++; else misses++;
         return hit;
     }
+
+    private boolean matches(int slot, Object owner, double x, double y, double z) {
+        return owners[slot] == owner
+            && xs[slot] == Double.doubleToRawLongBits(x)
+            && ys[slot] == Double.doubleToRawLongBits(y)
+            && zs[slot] == Double.doubleToRawLongBits(z);
+    }
+    public void verify(int slot, Object owner, double x, double y, double z, double actual) {
+        if (!matches(slot, owner, x, y, z)) return;
+        verified++;
+        if (Double.doubleToRawLongBits(values[slot]) != Double.doubleToRawLongBits(actual)) mismatches++;
+    }
+    public long verified() { return verified; }
+    public long mismatches() { return mismatches; }
 
     public double value(int slot) { return values[slot]; }
 
@@ -59,6 +70,6 @@ public final class ExactNoiseCache {
 
     public void clear() {
         Arrays.fill(owners, null);
-        hits = misses = 0;
+        hits = misses = verified = mismatches = 0;
     }
 }

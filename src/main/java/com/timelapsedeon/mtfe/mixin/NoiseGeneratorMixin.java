@@ -1,6 +1,7 @@
 package com.timelapsedeon.mtfe.mixin;
 
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
+import com.timelapsedeon.mtfe.diagnostics.NoiseStageFingerprint;
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
@@ -30,5 +31,6 @@ abstract class NoiseGeneratorMixin {
                 NoiseTiming.finish(sample);
             }
         }
+        if (NoiseStageFingerprint.ENABLED) NoiseStageFingerprint.capture(cir.getReturnValue());
     }
 }

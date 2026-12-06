@@ -24,6 +24,7 @@ public final class HeadlessProbe {
             MTFE.LOGGER.info("MTFE_HEADLESS_REGISTRY densityFunctions={}", registered);
             // Generate fixed, distant coordinates, separated from spawn generation.
             // Sequential requests are a compatibility smoke test, not a throughput benchmark.
+            NoiseStageFingerprint.start();
             level.getChunk(64, 64);
             try (Recording recording = new Recording()) {
                 recording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(2)).withStackTrace();
@@ -48,6 +49,8 @@ public final class HeadlessProbe {
                 MTFE.LOGGER.info("MTFE_HEADLESS_RESULT requestedChunks={} elapsedMs={} {}", chunks, elapsed / 1_000_000.0, NoiseTiming.report());
                 MTFE.LOGGER.info("MTFE_HEADLESS_COORDS {}", NoiseTiming.coordinateReport());
                 MTFE.LOGGER.info("MTFE_NOISE_CACHE enabled={} {}", NoiseMemoization.ENABLED, NoiseMemoization.report());
+                if (NoiseStageFingerprint.ENABLED) MTFE.LOGGER.info("MTFE_NOISE_STAGE {}", NoiseStageFingerprint.report());
+                MTFE.LOGGER.info("MTFE_CACHE_VERIFY enabled={} {}", NoiseMemoization.VERIFY, NoiseMemoization.verificationReport());
                 MTFE.LOGGER.info("MTFE_TERRAIN_HASH {}", TerrainFingerprint.hash(level, 65, 73));
             }
         } catch (Exception e) {
