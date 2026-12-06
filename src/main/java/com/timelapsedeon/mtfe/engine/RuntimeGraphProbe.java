@@ -28,6 +28,7 @@ public final class RuntimeGraphProbe {
     private final Map<String, Integer> opaque = new TreeMap<>();
     private int errors;
     private final IdentityHashMap<NormalNoise, SeededNoise.Session> seeded = new IdentityHashMap<>();
+    private final IdentityHashMap<NormalNoise, Set<SliceLive.Scale>> directScales=new IdentityHashMap<>();
     private RuntimeGraphProbe() {}
 
     public static void run(ServerLevel level) {
@@ -36,22 +37,7 @@ public final class RuntimeGraphProbe {
     public static void run(ServerLevel level,boolean opencl,boolean allowCpu) {
         var probe = new RuntimeGraphProbe();
         NoiseRouter router = RouterSource.original(level.getChunkSource().randomState().router());
-        Map<String, DensityFunction> roots = new LinkedHashMap<>();
-        roots.put("barrier", router.barrierNoise());
-        roots.put("floodedness", router.fluidLevelFloodednessNoise());
-        roots.put("spread", router.fluidLevelSpreadNoise());
-        roots.put("lava", router.lavaNoise());
-        roots.put("temperature", router.temperature());
-        roots.put("vegetation", router.vegetation());
-        roots.put("continents", router.continents());
-        roots.put("erosion", router.erosion());
-        roots.put("depth", router.depth());
-        roots.put("ridges", router.ridges());
-        roots.put("initialDensity", router.initialDensityWithoutJaggedness());
-        roots.put("finalDensity", router.finalDensity());
-        roots.put("veinToggle", router.veinToggle());
-        roots.put("veinRidged", router.veinRidged());
-        roots.put("veinGap", router.veinGap());
+        Map<String,DensityFunction> roots=roots(router);
         int translatedRoots = 0;
         for (var entry : roots.entrySet()) {
             boolean translated = probe.lower(entry.getValue()).isPresent();
@@ -100,6 +86,33 @@ public final class RuntimeGraphProbe {
         probe.verifyRegional(roots,opencl,allowCpu);
     }
 
+    private static Map<String,DensityFunction> roots(NoiseRouter router){
+        Map<String, DensityFunction> roots = new LinkedHashMap<>();
+        roots.put("barrier", router.barrierNoise());
+        roots.put("floodedness", router.fluidLevelFloodednessNoise());
+        roots.put("spread", router.fluidLevelSpreadNoise());
+        roots.put("lava", router.lavaNoise());
+        roots.put("temperature", router.temperature());
+        roots.put("vegetation", router.vegetation());
+        roots.put("continents", router.continents());
+        roots.put("erosion", router.erosion());
+        roots.put("depth", router.depth());
+        roots.put("ridges", router.ridges());
+        roots.put("initialDensity", router.initialDensityWithoutJaggedness());
+        roots.put("finalDensity", router.finalDensity());
+        roots.put("veinToggle", router.veinToggle());
+        roots.put("veinRidged", router.veinRidged());
+        roots.put("veinGap", router.veinGap());
+        return roots;
+    }
+    /** Read-only catalog of exact direct-noise affine scales. Identity is seeded state, not name/seed. */
+    static Map<NormalNoise,List<SliceLive.Scale>> directNoiseCatalog(ServerLevel level){
+        var probe=new RuntimeGraphProbe();
+        for(var f:roots(RouterSource.original(level.getChunkSource().randomState().router())).values())probe.lower(f);
+        var out=new IdentityHashMap<NormalNoise,List<SliceLive.Scale>>();
+        probe.directScales.forEach((n,s)->out.put(n,List.copyOf(s)));
+        return Collections.unmodifiableMap(out);
+    }
     private void verifyRegional(Map<String,DensityFunction> roots,boolean opencl,boolean allowCpu) {
         var chunks=new ArrayList<RegionalLattice.Chunk>();
         for(int x=-2;x<2;x++) for(int z=-2;z<2;z++) chunks.add(new RegionalLattice.Chunk(x,z));
@@ -396,6 +409,8 @@ public final class RuntimeGraphProbe {
     private Optional<FieldPlan.Node> noise(Map<String, Object> args, boolean shifted) {
         if (!(args.get("noise") instanceof DensityFunction.NoiseHolder h) || h.noise() == null) return Optional.empty();
         double xz = number(args, "xzScale"), y = number(args, "yScale");
+        if(!shifted && h.noise().getClass()==NormalNoise.class && Double.isFinite(xz) && Double.isFinite(y))
+            directScales.computeIfAbsent(h.noise(),k->new LinkedHashSet<>()).add(new SliceLive.Scale(xz,y));
         FieldPlan.Node nx = scaled(FieldPlan.X, xz), ny = scaled(FieldPlan.Y, y), nz = scaled(FieldPlan.Z, xz);
         if (shifted) {
             var sx = child(args, "shiftX"); var sy = child(args, "shiftY"); var sz = child(args, "shiftZ");

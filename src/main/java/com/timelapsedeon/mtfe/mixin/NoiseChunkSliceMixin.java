@@ -15,12 +15,11 @@ abstract class NoiseChunkSliceMixin {
     @Shadow @Final int cellNoiseMinY;
     @Shadow @Final int cellWidth;
     @Shadow @Final int cellHeight;
-    @Shadow @Final private DensityFunction.ContextProvider sliceFillingContextProvider;
 
     @WrapMethod(method="fillSlice")
     private void mtfe$slice(boolean start,int cellX,Operation<Void> original){
         if(!SliceLive.active()){original.call(start,cellX);return;}
-        try(var scope=SliceLive.enter((NoiseChunk)(Object)this,sliceFillingContextProvider,
+        try(var scope=SliceLive.enter((NoiseChunk)(Object)this,
                 cellX*cellWidth,firstCellZ*cellWidth,cellNoiseMinY*cellHeight,
                 cellCountXZ+1,cellCountY+1,cellWidth,cellHeight)){
             original.call(start,cellX);

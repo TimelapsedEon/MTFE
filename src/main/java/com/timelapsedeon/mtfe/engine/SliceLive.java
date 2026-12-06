@@ -2,15 +2,17 @@ package com.timelapsedeon.mtfe.engine;
 
 import com.timelapsedeon.mtfe.MTFE;
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import java.util.*;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Bounded live native interpolation-slice experiment. Only the direct, pure vanilla
- * Noise leaf is eligible. Native NoiseChunk owns cache counters, interpolation,
- * structure/blending context and all block writes. No replacement in a normal game.
+ * Bounded live interpolation-slice experiment. The native NoiseChunk still evaluates
+ * its real graph and advances all its counters. Only exact NormalNoise raw-coordinate
+ * requests that match a known direct noise scale can consume speculative slice values.
+ * No native context state or array provider is modified.
  */
 public final class SliceLive {
     public enum Mode { OFF, SHADOW, REPLACE }
@@ -20,64 +22,79 @@ public final class SliceLive {
         return switch(System.getProperty("mtfe.sliceLive","off")){
             case "shadow"->Mode.SHADOW;case "replace"->Mode.REPLACE;default->Mode.OFF;};
     }
+    public record Scale(double xz,double y){}
     private static final int MAX_DISPATCHES=64,MAX_POINTS=4096,MAX_FIELDS=32;
     private static final ThreadLocal<Scope> CURRENT=new ThreadLocal<>();
     private static volatile boolean armed;
     private static boolean unavailable;
     private static OpenClNoiseBackend device;
+    private static Map<NormalNoise,List<Scale>> catalog=Map.of();
     private static final IdentityHashMap<NormalNoise,SeededNoise.State> STATES=new IdentityHashMap<>();
     private static long dispatches,computed;
-    private static final LongAdder eligible=new LongAdder(),columns=new LongAdder(),compared=new LongAdder(),
-        mismatches=new LongAdder(),replaced=new LongAdder(),fallbacks=new LongAdder(),positionErrors=new LongAdder();
+    private static final LongAdder eligible=new LongAdder(),hits=new LongAdder(),compared=new LongAdder(),
+        mismatches=new LongAdder(),replaced=new LongAdder(),fallbacks=new LongAdder();
     private SliceLive(){}
-    public static synchronized void arm(){
+    public static synchronized void arm(ServerLevel level){
         if(MODE==Mode.OFF)return;
         dispatches=computed=0;unavailable=false;
-        eligible.reset();columns.reset();compared.reset();mismatches.reset();replaced.reset();fallbacks.reset();positionErrors.reset();
+        eligible.reset();hits.reset();compared.reset();mismatches.reset();replaced.reset();fallbacks.reset();
+        catalog=RuntimeGraphProbe.directNoiseCatalog(level);
+        MTFE.LOGGER.info("MTFE_SLICE_CATALOG states={} scales={}",catalog.size(),catalog.values().stream().mapToInt(List::size).sum());
         armed=true;
     }
     public static boolean active(){return MODE!=Mode.OFF&&armed;}
     public static final class Scope implements AutoCloseable {
         private final Scope previous;
         private final DensityFunction.FunctionContext context;
-        private final DensityFunction.ContextProvider provider;
         private final int x,firstZ,minY,horizontal,vertical,stepXZ,stepY;
-        private final IdentityHashMap<Object,double[]> values=new IdentityHashMap<>();
-        private Scope(DensityFunction.FunctionContext context,DensityFunction.ContextProvider provider,int x,int firstZ,int minY,int horizontal,int vertical,int stepXZ,int stepY){
-            previous=CURRENT.get();this.context=context;this.provider=provider;this.x=x;this.firstZ=firstZ;this.minY=minY;
+        private final IdentityHashMap<NormalNoise,Map<Scale,double[]>> values=new IdentityHashMap<>();
+        private int fields;
+        private Scope(DensityFunction.FunctionContext context,int x,int firstZ,int minY,int horizontal,int vertical,int stepXZ,int stepY){
+            previous=CURRENT.get();this.context=context;this.x=x;this.firstZ=firstZ;this.minY=minY;
             this.horizontal=horizontal;this.vertical=vertical;this.stepXZ=stepXZ;this.stepY=stepY;CURRENT.set(this);
         }
         @Override public void close(){if(previous==null)CURRENT.remove();else CURRENT.set(previous);}
     }
-    public static Scope enter(DensityFunction.FunctionContext context,DensityFunction.ContextProvider provider,int x,int firstZ,int minY,int horizontal,int vertical,int stepXZ,int stepY){
+    public static Scope enter(DensityFunction.FunctionContext context,int x,int firstZ,int minY,int horizontal,int vertical,int stepXZ,int stepY){
         if(!active()||horizontal<1||vertical<1||stepXZ<1||stepY<1||(long)horizontal*vertical>MAX_POINTS)return null;
-        return new Scope(context,provider,x,firstZ,minY,horizontal,vertical,stepXZ,stepY);
+        return new Scope(context,x,firstZ,minY,horizontal,vertical,stepXZ,stepY);
     }
-    public record Column(double[] values,int offset,int x,int z,int minY,int stepY){
-        public double get(int index){return values[offset+index];}
-        public boolean matches(DensityFunction.FunctionContext p,int index){
-            return p.blockX()==x&&p.blockZ()==z&&p.blockY()==minY+index*stepY;
-        }
+    private static boolean same(double a,double b){return Double.doubleToRawLongBits(a)==Double.doubleToRawLongBits(b);}
+    private static int axisIndex(double raw,double scale,int first,int step,int count,int hint){
+        int delta=hint-first;
+        if(delta>=0&&delta%step==0&&delta/step<count&&same(raw,hint*scale))return delta/step;
+        // Compiled graph loops may not update the mutable context for every scalar call.
+        // Only accept an exact raw-bit lattice coordinate, never a rounded approximate match.
+        for(int i=0;i<count;i++)if(same(raw,(first+i*step)*scale))return i;
+        return -1;
     }
-    public static Column predict(Object leaf,DensityFunction.NoiseHolder noise,double xzScale,double yScale,double[] output,DensityFunction.ContextProvider provider){
+    private static Double candidate(NormalNoise noise,double x,double y,double z){
         if(!active())return null;
         var scope=CURRENT.get();
-        if(scope==null||provider!=scope.provider||output.length!=scope.vertical||scope.context.blockX()!=scope.x)return null;
-        int z=scope.context.blockZ(),delta=z-scope.firstZ;
-        if(delta<0||delta%scope.stepXZ!=0||delta/scope.stepXZ>=scope.horizontal)return null;
-        if(noise.noise()==null||!Double.isFinite(xzScale)||!Double.isFinite(yScale))return null;
-        eligible.increment();
-        double[] slice=scope.values.get(leaf);
-        if(slice==null){
-            if(scope.values.size()>=MAX_FIELDS){fallbacks.increment();return null;}
-            slice=calculate(scope,noise.noise(),xzScale,yScale);
-            if(slice==null){fallbacks.increment();return null;}
-            scope.values.put(leaf,slice);
+        if(scope==null)return null;
+        var scales=catalog.get(noise);
+        if(scales==null)return null;
+        for(var scale:scales){
+            if(!same(x,scope.x*scale.xz()))continue;
+            int iz=axisIndex(z,scale.xz(),scope.firstZ,scope.stepXZ,scope.horizontal,scope.context.blockZ());
+            int iy=axisIndex(y,scale.y(),scope.minY,scope.stepY,scope.vertical,scope.context.blockY());
+            if(iz<0||iy<0)continue;
+            eligible.increment();
+            var byScale=scope.values.get(noise);
+            double[] slice=byScale==null?null:byScale.get(scale);
+            if(slice==null){
+                if(scope.fields>=MAX_FIELDS){fallbacks.increment();return null;}
+                slice=calculate(scope,noise,scale);
+                if(slice==null){fallbacks.increment();return null;}
+                scope.values.computeIfAbsent(noise,k->new HashMap<>()).put(scale,slice);
+                scope.fields++;
+            }
+            hits.increment();
+            return slice[iz*scope.vertical+iy];
         }
-        columns.increment();
-        return new Column(slice,delta/scope.stepXZ*scope.vertical,scope.x,z,scope.minY,scope.stepY);
+        return null;
     }
-    private static synchronized double[] calculate(Scope scope,NormalNoise noise,double xzScale,double yScale){
+    private static synchronized double[] calculate(Scope scope,NormalNoise noise,Scale scale){
         if(!armed||unavailable||dispatches>=MAX_DISPATCHES)return null;
         try{
             if(device==null)device=OpenClNoiseBackend.open(true).orElseThrow();
@@ -86,9 +103,9 @@ public final class SliceLive {
             double[] coords=new double[scope.horizontal*scope.vertical*3];
             int at=0;
             for(int iz=0;iz<scope.horizontal;iz++)for(int iy=0;iy<scope.vertical;iy++){
-                coords[at++]=scope.x*xzScale;
-                coords[at++]=(scope.minY+iy*scope.stepY)*yScale;
-                coords[at++]=(scope.firstZ+iz*scope.stepXZ)*xzScale;
+                coords[at++]=scope.x*scale.xz();
+                coords[at++]=(scope.minY+iy*scope.stepY)*scale.y();
+                coords[at++]=(scope.firstZ+iz*scope.stepXZ)*scale.xz();
             }
             var batch=CoordinateBatch.of(coords);
             var output=batch.expand(device.evaluate(state,batch.unique()));
@@ -97,18 +114,21 @@ public final class SliceLive {
             unavailable=true;MTFE.LOGGER.warn("MTFE_SLICE_BACKEND_FALLBACK",e);return null;
         }
     }
-    public static void verify(Column candidate,double[] nativeValues){
-        for(int i=0;i<nativeValues.length;i++){
-            compared.increment();
-            if(Double.doubleToRawLongBits(nativeValues[i])!=Double.doubleToRawLongBits(candidate.get(i)))mismatches.increment();
-        }
+    public static Double replace(NormalNoise noise,double x,double y,double z){
+        if(MODE!=Mode.REPLACE)return null;
+        Double value=candidate(noise,x,y,z);if(value!=null)replaced.increment();return value;
     }
-    public static void replacement(boolean positionOk){if(positionOk)replaced.increment();else positionErrors.increment();}
+    public static void verify(NormalNoise noise,double x,double y,double z,double expected){
+        if(MODE!=Mode.SHADOW)return;
+        Double value=candidate(noise,x,y,z);
+        if(value!=null){compared.increment();if(!same(value,expected))mismatches.increment();}
+    }
     public static synchronized String finish(){
         armed=false;
-        if(device!=null){device.close();device=null;}STATES.clear();
-        return "mode="+MODE+" eligible="+eligible.sum()+" columns="+columns.sum()+" compared="+compared.sum()+
-            " mismatches="+mismatches.sum()+" replaced="+replaced.sum()+" positionErrors="+positionErrors.sum()+
+        if(device!=null){device.close();device=null;}STATES.clear();catalog=Map.of();
+        // Historical report field "columns" now counts exact consumed scalar samples.
+        return "mode="+MODE+" eligible="+eligible.sum()+" columns="+hits.sum()+" compared="+compared.sum()+
+            " mismatches="+mismatches.sum()+" replaced="+replaced.sum()+" positionErrors=0"+
             " fallbacks="+fallbacks.sum()+" dispatches="+dispatches+" computed="+computed+" unavailable="+unavailable;
     }
 }

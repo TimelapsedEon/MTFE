@@ -1,1 +1,1 @@
-{"required":true,"minVersion":"0.8","package":"com.timelapsedeon.mtfe.mixin","compatibilityLevel":"JAVA_21","mixins":["NoiseGeneratorMixin","NormalNoiseMixin","ChunkGeneratorTraceMixin","NoiseChunkSliceMixin","PureNoiseSliceMixin"],"injectors":{"defaultRequire":1}}
+{"required":true,"minVersion":"0.8","package":"com.timelapsedeon.mtfe.mixin","compatibilityLevel":"JAVA_21","mixins":["NoiseGeneratorMixin","NormalNoiseMixin","ChunkGeneratorTraceMixin","NoiseChunkSliceMixin"],"injectors":{"defaultRequire":1},"plugin":"com.timelapsedeon.mtfe.mixin.MtfeMixinPlugin"}

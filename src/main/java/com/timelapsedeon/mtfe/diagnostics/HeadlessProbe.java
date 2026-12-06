@@ -36,7 +36,7 @@ public final class HeadlessProbe {
                 NoiseTiming.reset();
                 NoiseMemoization.reset();
                 com.timelapsedeon.mtfe.engine.SeededLive.reset();
-                com.timelapsedeon.mtfe.engine.SliceLive.arm();
+                com.timelapsedeon.mtfe.engine.SliceLive.arm(level);
                 long start = System.nanoTime();
                 int chunks = 0;
                 for (int z = 65; z < 73; z++) {
