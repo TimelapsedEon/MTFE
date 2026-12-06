@@ -2,6 +2,7 @@ package com.timelapsedeon.mtfe;
 
 import com.mojang.logging.LogUtils;
 import com.timelapsedeon.mtfe.diagnostics.DensityAudit;
+import com.timelapsedeon.mtfe.diagnostics.HeadlessProbe;
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -30,6 +31,7 @@ public final class MTFE {
 
     private void started(ServerStartedEvent event) {
         if (Boolean.getBoolean("mtfe.audit")) DensityAudit.log(event.getServer().getResourceManager());
+        if (Boolean.getBoolean("mtfe.headlessProbe")) HeadlessProbe.run(event.getServer());
     }
 
     private void stopped(ServerStoppedEvent event) {

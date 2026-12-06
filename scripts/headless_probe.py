@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Isolated production-server probe. No existing worlds or user configs are touched."""
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PINS = {
+    "tectonic-3.0.28-neoforge-21.1.jar": (
+        "https://cdn.modrinth.com/data/lWDHr9jE/versions/n4iyW7aB/tectonic-3.0.28-neoforge-21.1.jar",
+        "e07b9cb54f078b7bf74c925c5cebd6643f0b4c210b8f94474e68659b69468ece7d61432f70eafe7abaa1dfa798e4638aad297987c121dc127588c2623b7f7a81"),
+    "lithostitched-1.8.1-neoforge-21.1.jar": (
+        "https://cdn.modrinth.com/data/XaDC71GB/versions/cZu4cHY3/lithostitched-1.8.1-neoforge-21.1.jar",
+        "6c02b8b269269d5aa84cb03bf824a1b5d52838e806c2fec8727eb4049925592dac9bb65c996858751fbb722f22ac59c4be09860e1f01e8f7b97c95be3faf7a57"),
+    "c2me-neoforge-mc1.21.1-0.4.0-alpha.0.124.jar": (
+        "https://cdn.modrinth.com/data/COlSi5iR/versions/VACgDPOc/c2me-neoforge-mc1.21.1-0.4.0-alpha.0.124.jar",
+        "ad5675893a856663659b4d73285d154615e6c1924fef0f52513e3f07895ba474e3629778087aa8ec0edcfd802c21ee773f6483397bde858ff30a2b62887b208b"),
+}
+NEO = "21.1.267"
+
+def download(url, target, sha512=None):
+    request = urllib.request.Request(url, headers={"User-Agent": "TimelapsedEon-MTFE/0.0.1 CI"})
+    with urllib.request.urlopen(request, timeout=90) as source, target.open("wb") as out:
+        shutil.copyfileobj(source, out)
+    if sha512 and hashlib.sha512(target.read_bytes()).hexdigest() != sha512:
+        raise RuntimeError(f"SHA-512 mismatch: {target.name}")
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--c2me", action="store_true")
+    parser.add_argument("--accept-eula", action="store_true", required=True)
+    args = parser.parse_args()
+    mode = "c2me" if args.c2me else "tectonic"
+    work = ROOT / "build" / "headless" / mode
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    mods = work / "mods"
+    mods.mkdir()
+    for filename, (url, digest) in PINS.items():
+        if filename.startswith("c2me") and not args.c2me:
+            continue
+        download(url, mods / filename, digest)
+    jars = list((ROOT / "build" / "libs").glob("mtfe-*.jar"))
+    jars = [p for p in jars if not p.name.endswith(("-sources.jar", "-javadoc.jar"))]
+    if len(jars) != 1:
+        raise RuntimeError(f"Expected one MTFE JAR, found {jars}")
+    shutil.copy2(jars[0], mods)
+    installer = work / "installer.jar"
+    download(f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{NEO}/neoforge-{NEO}-installer.jar", installer)
+    with (work / "install.log").open("w") as log:
+        subprocess.run(["java", "-jar", "installer.jar", "--installServer"], cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=360)
+    (work / "eula.txt").write_text("eula=true\n")
+    (work / "server.properties").write_text(
+        "level-seed=39172641\nlevel-name=probe-world\nview-distance=3\nsimulation-distance=3\n"
+        "max-tick-time=-1\nserver-ip=127.0.0.1\nserver-port=25565\n"
+        "enable-query=false\nenable-rcon=false\n")
+    argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
+    cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
+           "-Dmtfe.headlessProbe=true", "@" + str(argsfile.relative_to(work)), "nogui"]
+    logpath = work / "console.log"
+    try:
+        with logpath.open("w") as log:
+            result = subprocess.run(cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=360)
+    finally:
+        if logpath.exists():
+            print("\n".join(logpath.read_text(errors="replace").splitlines()[-160:]), flush=True)
+    content = logpath.read_text(errors="replace")
+    marker = re.search(r"MTFE_HEADLESS_RESULT requestedChunks=(\d+) elapsedMs=([\d.]+) Completed noise fills=(\d+), summed elapsed=([\d.]+) ms, mean=([\d.]+) ms, max=([\d.]+) ms", content)
+    if result.returncode or not marker or "MTFE_HEADLESS_ERROR" in content:
+        raise RuntimeError("Headless probe did not finish successfully")
+    chunks, wall, fills, total, mean, maximum = marker.groups()
+    census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
+    report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
+              "note": "Single sequential smoke probe; not a controlled speed comparison."}
+    (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
+    if int(chunks) != 16 or (not args.c2me and int(fills) == 0):
+        raise RuntimeError("Expected 16 completed chunk requests and nonzero vanilla-path noise timing")
+
+if __name__ == "__main__":
+    main()
