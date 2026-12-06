@@ -68,8 +68,9 @@ public final class ExactNoiseCache {
     public long hits() { return hits; }
     public long misses() { return misses; }
 
+    public void resetCounters() { hits = misses = verified = mismatches = 0; }
     public void clear() {
         Arrays.fill(owners, null);
-        hits = misses = verified = mismatches = 0;
+        resetCounters();
     }
 }

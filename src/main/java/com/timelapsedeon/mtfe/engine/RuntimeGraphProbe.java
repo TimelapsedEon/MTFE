@@ -28,6 +28,9 @@ public final class RuntimeGraphProbe {
     private RuntimeGraphProbe() {}
 
     public static void run(ServerLevel level) {
+        run(level,Boolean.getBoolean("mtfe.openclShadow"),Boolean.getBoolean("mtfe.openclAllowCpu"));
+    }
+    public static void run(ServerLevel level,boolean opencl,boolean allowCpu) {
         var probe = new RuntimeGraphProbe();
         NoiseRouter router = RouterSource.original(level.getChunkSource().randomState().router());
         Map<String, DensityFunction> roots = new LinkedHashMap<>();
@@ -60,7 +63,7 @@ public final class RuntimeGraphProbe {
                 for (int y : new int[]{-64, -1, 0, 63, 319}) points.add(new FieldPlan.Point(x, y, z));
         points.addAll(List.copyOf(points));
         probe.verifySeededNoise();
-        if(Boolean.getBoolean("mtfe.openclShadow")) probe.verifyOpenCl();
+        if(opencl) probe.verifyOpenCl(allowCpu);
         var eligible = probe.nodes.entrySet().stream().filter(e -> e.getValue().isPresent()).toList();
         long verified = 0, mismatches = 0, hits = 0, evaluations = 0, leafCalls = 0;
         for (int offset = 0; offset < eligible.size(); offset += 8) {
@@ -89,16 +92,18 @@ public final class RuntimeGraphProbe {
                 roots.size(), translatedRoots, probe.nodes.size(), eligible.size(), probe.errors, verified, mismatches, hits, evaluations, leafCalls);
         if (eligible.isEmpty() || verified == 0 || mismatches != 0 || probe.errors != 0)
             throw new IllegalStateException("Engine scalar shadow gate failed");
-        probe.verifyRegional(roots);
+        probe.verifyRegional(roots,opencl,allowCpu);
     }
 
-    private void verifyRegional(Map<String,DensityFunction> roots) {
+    private void verifyRegional(Map<String,DensityFunction> roots,boolean opencl,boolean allowCpu) {
         var chunks=new ArrayList<RegionalLattice.Chunk>();
         for(int x=-2;x<2;x++) for(int z=-2;z<2;z++) chunks.add(new RegionalLattice.Chunk(x,z));
         // Standard Overworld shape used as a diagnostic fixture, not assumed for other worlds.
         var region=new RegionalLattice(chunks,4,-64,384,8);
         var supported=roots.values().stream().filter(f->nodes.get(f).isPresent()).toList();
+        long start=System.nanoTime();
         var result=region.evaluate(supported.stream().map(f->nodes.get(f).orElseThrow()).toList());
+        long scalarNanos=System.nanoTime()-start;
         long verified=0,mismatches=0;
         for(int i=0;i<supported.size();i++) for(int j=0;j<region.pointCount();j++) {
             var p=region.point(j);
@@ -110,18 +115,25 @@ public final class RuntimeGraphProbe {
             chunks.size(),region.independentPoints(),region.pointCount(),supported.size(),verified,mismatches,result.stats().nativeLeafCalls());
         if(verified==0 || mismatches!=0 || region.pointCount()>=region.independentPoints())
             throw new IllegalStateException("Regional lattice shadow gate failed");
-        verifyBatched(region,supported.stream().map(f->nodes.get(f).orElseThrow()).toList(),result);
+        verifyBatched(region,supported.stream().map(f->nodes.get(f).orElseThrow()).toList(),result,opencl,allowCpu,scalarNanos);
     }
 
-    private static void verifyBatched(RegionalLattice region,List<FieldPlan.Node> roots,RegionalLattice.Result reference) {
+    private static void verifyBatched(RegionalLattice region,List<FieldPlan.Node> roots,RegionalLattice.Result reference,boolean opencl,boolean allowCpu,long scalarNanos) {
         var cpu=new FieldBatchExecutor(null,512);
+        long cpuStart=System.nanoTime();
         var cpuResult=region.evaluate(roots,cpu::evaluate);
+        long cpuNanos=System.nanoTime()-cpuStart;
         long cpuMismatch=compare(reference,cpuResult);
         long gpuMismatch=0,gpuVerified=0,dispatches=0,gpuSamples=0,failures=0;
-        if(Boolean.getBoolean("mtfe.openclShadow")) {
-            try(var device=OpenClNoiseBackend.open(Boolean.getBoolean("mtfe.openclAllowCpu")).orElseThrow()) {
+        long hybridNanos=0,openclInitNanos=0;
+        if(opencl) {
+            long initStart=System.nanoTime();
+            try(var device=OpenClNoiseBackend.open(allowCpu).orElseThrow()) {
+                openclInitNanos=System.nanoTime()-initStart;
                 var hybrid=new FieldBatchExecutor(device,512);
+                long hybridStart=System.nanoTime();
                 var result=region.evaluate(roots,hybrid::evaluate);
+                hybridNanos=System.nanoTime()-hybridStart;
                 gpuMismatch=compare(reference,result);
                 gpuVerified=(long)roots.size()*region.pointCount();
                 var stats=hybrid.counters();
@@ -133,6 +145,7 @@ public final class RuntimeGraphProbe {
         long cpuVerified=(long)roots.size()*region.pointCount();
         MTFE.LOGGER.info("MTFE_BATCH_RESULT cpuVerified={} cpuMismatches={} gpuVerified={} gpuMismatches={} gpuDispatches={} gpuSamples={} gpuFailures={} splits={}",
                 cpuVerified,cpuMismatch,gpuVerified,gpuMismatch,dispatches,gpuSamples,failures,cpu.counters().splits());
+        MTFE.LOGGER.info("MTFE_ENGINE_TIMING scalarMs={} batchedCpuMs={} hybridMs={} openclInitMs={} (single diagnostic pass; not a worldgen benchmark)",scalarNanos/1e6,cpuNanos/1e6,hybridNanos/1e6,openclInitNanos/1e6);
         if(cpuMismatch!=0) throw new IllegalStateException("Batched JVM regional parity gate failed");
     }
     private static long compare(RegionalLattice.Result a,RegionalLattice.Result b) {
@@ -238,8 +251,8 @@ public final class RuntimeGraphProbe {
                 seeded.size(), verified, mismatches, hits, preparations);
         if (verified == 0 || mismatches != 0 || hits == 0) throw new IllegalStateException("Seeded noise parity gate failed");
     }
-    private void verifyOpenCl() {
-        var opened=OpenClNoiseBackend.open(Boolean.getBoolean("mtfe.openclAllowCpu"));
+    private void verifyOpenCl(boolean allowCpu) {
+        var opened=OpenClNoiseBackend.open(allowCpu);
         if(opened.isEmpty()) throw new IllegalStateException("Requested OpenCL conformance device unavailable");
         long verified=0,mismatches=0;
         try(var backend=opened.orElseThrow()) {

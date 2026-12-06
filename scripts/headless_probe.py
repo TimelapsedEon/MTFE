@@ -127,7 +127,7 @@ def main():
                    "replacement_ms": reports[2]["elapsed_ms"]}
         (work / "seeded-live-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
         print("MTFE_SEEDED_LIVE_SUMMARY "+json.dumps(summary),flush=True)
-        if not shadow["verified"] or shadow["mismatches"] or not replace["replaced"] or not all(stages.values()):
+        if not shadow["verified"] or shadow["mismatches"] or not replace["replaced"] or not shadow["memo_hits"] or not replace["memo_hits"] or not all(stages.values()):
             raise RuntimeError("Seeded live early-stage gate failed")
         # This gate certifies early-stage output only; full terrain remains independently gated.
     elif args.cache_verify:
@@ -231,10 +231,10 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, e
         traces.setdefault(stage_name, {})[f"{x},{z}"] = digest
     if stage and (len(traces.get("noise", {})) != 64 or len(traces.get("final", {})) != 64):
         raise RuntimeError("Missing required stage trace snapshots")
-    live = re.search(r"MTFE_SEEDED_LIVE mode=(OFF|SHADOW|REPLACE) verified=(\d+) mismatches=(\d+) replaced=(\d+) fallbacks=(\d+) axisHits=(\d+) axisPreparations=(\d+)",content)
+    live = re.search(r"MTFE_SEEDED_LIVE mode=(OFF|SHADOW|REPLACE) verified=(\d+) mismatches=(\d+) replaced=(\d+) fallbacks=(\d+) axisHits=(\d+) axisPreparations=(\d+) memoHits=(\d+) memoMisses=(\d+)",content)
     if not live or live[1] != seeded_mode.upper():
         raise RuntimeError("Missing seeded live evidence")
-    live_report = dict(zip(("verified","mismatches","replaced","fallbacks","axis_hits","axis_preparations"),map(int,live.groups()[1:])))
+    live_report = dict(zip(("verified","mismatches","replaced","fallbacks","axis_hits","axis_preparations","memo_hits","memo_misses"),map(int,live.groups()[1:])))
     engine_report = None
     if engine:
         marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)

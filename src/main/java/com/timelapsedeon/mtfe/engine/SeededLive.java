@@ -1,6 +1,7 @@
 package com.timelapsedeon.mtfe.engine;
 
 import com.timelapsedeon.mtfe.optimization.NoiseMemoization;
+import com.timelapsedeon.mtfe.optimization.ExactNoiseCache;
 import java.util.*;
 import java.util.concurrent.atomic.*;
 
@@ -20,17 +21,19 @@ public final class SeededLive {
     private static final AtomicLong EPOCH=new AtomicLong();
     private static final ThreadLocal<Worker> WORKER=new ThreadLocal<>();
     private static final LongAdder VERIFIED=new LongAdder(), MISMATCHES=new LongAdder(),
-            REPLACED=new LongAdder(), FALLBACKS=new LongAdder(), HITS=new LongAdder(), PREPARATIONS=new LongAdder();
+            REPLACED=new LongAdder(), FALLBACKS=new LongAdder(), HITS=new LongAdder(), PREPARATIONS=new LongAdder(), MEMO_HITS=new LongAdder(), MEMO_MISSES=new LongAdder();
     private SeededLive() {}
     public static boolean active() { Worker w=WORKER.get(); return w!=null && w.active; }
     private static final class Worker {
         final long epoch=EPOCH.get();
         // Keys contain copied octave state, not Minecraft world references.
         final IdentityHashMap<SeededNoise.State,SeededNoise.Session> sessions=new IdentityHashMap<>();
+        final ExactNoiseCache memo=new ExactNoiseCache(8192);
         int allocated;
         boolean active;
-        long verified,mismatches,replaced,fallbacks,axisHits,axisPreparations;
+        long verified,mismatches,replaced,fallbacks,axisHits,axisPreparations,memoHits,memoMisses;
         void drain() {
+            memoHits+=memo.hits(); memoMisses+=memo.misses(); memo.resetCounters();
             for(var s:sessions.values()) {
                 var c=s.drainCounters();
                 axisHits+=c.hits(); axisPreparations+=c.preparations();
@@ -42,7 +45,7 @@ public final class SeededLive {
             long cost=(long)state.octaves()*3*AXIS_SLOTS;
             if(cost>MAX_AXIS_ENTRIES) return null;
             if(sessions.size()>=MAX_SESSIONS || allocated+cost>MAX_AXIS_ENTRIES) {
-                drain(); sessions.clear(); allocated=0;
+                drain(); sessions.clear(); memo.clear(); allocated=0;
             }
             s=new SeededNoise.Session(state,AXIS_SLOTS);
             sessions.put(state,s); allocated+=(int)cost;
@@ -51,8 +54,8 @@ public final class SeededLive {
         void finish() {
             drain();
             VERIFIED.add(verified); MISMATCHES.add(mismatches); REPLACED.add(replaced); FALLBACKS.add(fallbacks);
-            HITS.add(axisHits); PREPARATIONS.add(axisPreparations);
-            verified=mismatches=replaced=fallbacks=axisHits=axisPreparations=0;
+            HITS.add(axisHits); PREPARATIONS.add(axisPreparations); MEMO_HITS.add(memoHits); MEMO_MISSES.add(memoMisses);
+            verified=mismatches=replaced=fallbacks=axisHits=axisPreparations=memoHits=memoMisses=0;
             active=false;
         }
     }
@@ -75,7 +78,12 @@ public final class SeededLive {
                 || Math.abs(x)>1e9 || Math.abs(y)>1e9 || Math.abs(z)>1e9) return null;
         try {
             var s=w.session(state);
-            return s==null?null:s.sample(x,y,z);
+            if(s==null) return null;
+            int slot=w.memo.slot(state,x,y,z);
+            if(w.memo.find(slot,state,x,y,z)) return w.memo.value(slot);
+            double result=s.sample(x,y,z);
+            w.memo.put(slot,state,x,y,z,result);
+            return result;
         } catch(RuntimeException unavailable) { return null; }
     }
     public static Double replace(SeededNoise.State state,double x,double y,double z) {
@@ -95,10 +103,11 @@ public final class SeededLive {
     }
     public static void newEpoch() { EPOCH.incrementAndGet(); }
     public static void reset() {
-        VERIFIED.reset(); MISMATCHES.reset(); REPLACED.reset(); FALLBACKS.reset(); HITS.reset(); PREPARATIONS.reset();
+        VERIFIED.reset(); MISMATCHES.reset(); REPLACED.reset(); FALLBACKS.reset(); HITS.reset(); PREPARATIONS.reset(); MEMO_HITS.reset(); MEMO_MISSES.reset();
     }
     public static String report() {
         return "mode="+MODE+" verified="+VERIFIED.sum()+" mismatches="+MISMATCHES.sum()+" replaced="+REPLACED.sum()
-                +" fallbacks="+FALLBACKS.sum()+" axisHits="+HITS.sum()+" axisPreparations="+PREPARATIONS.sum();
+                +" fallbacks="+FALLBACKS.sum()+" axisHits="+HITS.sum()+" axisPreparations="+PREPARATIONS.sum()
+                +" memoHits="+MEMO_HITS.sum()+" memoMisses="+MEMO_MISSES.sum();
     }
 }

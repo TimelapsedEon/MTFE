@@ -2,7 +2,22 @@
 
 Experimental NeoForge 1.21.1 add-on for Tectonic. Objective: lower generation cost without changing terrain, biome placement, seeds or existing settings.
 
-## v0.0.2 — experimental noise memoization
+## v0.1.0-alpha.1 — independent engine conformance preview
+
+This branch implements a typed mathematical graph, independent seeded normal-noise evaluator, bounded axis and exact-coordinate reuse, shared regional lattice, demand-batched CPU execution and optional FP64 OpenCL batch execution. It is **not yet a production world-generation accelerator**. The normal chunk lifecycle and rendering pipeline are unchanged by default. The experimental live replacement is restricted to disposable headless tests.
+
+### Client hardware and modpack verification
+
+Use only a fresh disposable copy of the pack and world. Replace the earlier MTFE JAR with this build; keep Tectonic, Lithostitched, Roxy/Voxy and their usual dependencies/configurations unchanged. Do not add C2ME OpenCL or remove any existing renderer. No additional native binaries are packaged.
+
+1. Enter a fresh Overworld; confirm normal chunk generation and Voxy rendering.
+2. With operator permissions (singleplayer cheats enabled), run `/mtfe enginecheck cpu`.
+3. Run `/mtfe enginecheck gpu` to test the physical GPU's OpenCL FP64 implementation. No software device is accepted by this command. If unavailable, it reports failure and leaves native generation unchanged.
+4. Supply the `logs/latest.log` from the test instance; engine results, selected device, regional comparisons, mod presence hints and single-pass diagnostic timings are logged. Commands are synchronous and may briefly stall the test world. These do not enable live GPU generation or benchmark Voxy throughput.
+
+Software OpenCL conformance is already exercised in CI with POCL. A physical GPU and the exact Roxy/Voxy client combination still require hardware validation. See [engine contract and gates](docs/ENGINE.md).
+
+## Legacy v0.0.2 — experimental noise memoization
 
 An experimental exact NormalNoise result cache is implemented, disabled by default; no speedup is claimed. Requires Tectonic 3.x; headless compatibility verified for Tectonic 3.0.28, Lithostitched 1.8.1 and optional C2ME 0.4.0-alpha.0.124 on NeoForge 21.1.267. No client-only classes or new content.
 
@@ -31,7 +46,7 @@ This is a profiled smoke test, not a throughput comparison or a terrain equivale
 
 ## Development
 
-The independent engine is being developed on engine-v2; see [engine contract](docs/ENGINE.md). The initial reference evaluator is a read-only shadow diagnostic, not enabled in live generation. The earlier experimental cache remains disabled by default.
+The independent engine is being developed on engine-v2; see [engine contract](docs/ENGINE.md). Default generation remains native. Experimental cache and independent execution are disabled by default; replacement is headless-only.
 
 See [benchmark plan](docs/BENCHMARK.md). Next: inspect sampled execution hotspots, measure exact density-call/cache behavior where warranted, and introduce measured, independently switchable transformations. The original diagnostic/cache path remains as a baseline; new engine work uses the separate engine contract.
 

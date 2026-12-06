@@ -5,6 +5,9 @@ import com.timelapsedeon.mtfe.diagnostics.DensityAudit;
 import com.timelapsedeon.mtfe.diagnostics.HeadlessProbe;
 import com.timelapsedeon.mtfe.diagnostics.NoiseTiming;
 import net.minecraft.commands.Commands;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.world.level.Level;
+import net.neoforged.fml.ModList;
 import net.minecraft.network.chat.Component;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
@@ -24,7 +27,7 @@ public final class MTFE {
         NeoForge.EVENT_BUS.addListener(this::started);
         NeoForge.EVENT_BUS.addListener(this::stopped);
         NeoForge.EVENT_BUS.addListener(this::commands);
-        LOGGER.info("MTFE diagnostics loaded; no terrain transformations. Noise timing enabled: {}", NoiseTiming.ENABLED);
+        LOGGER.info("MTFE engine preview; seeded mode={}, noise timing enabled={}",com.timelapsedeon.mtfe.engine.SeededLive.MODE,NoiseTiming.ENABLED);
     }
 
     private void starting(ServerAboutToStartEvent event) { NoiseTiming.reset(); com.timelapsedeon.mtfe.engine.SeededLive.newEpoch(); }
@@ -40,9 +43,37 @@ public final class MTFE {
         com.timelapsedeon.mtfe.engine.SeededLive.newEpoch();
     }
 
+    /** Explicit operator diagnostic. Never loads Roxy or Voxy classes, writes chunks or enables replacement. */
+    private int engineCheck(CommandSourceStack source,boolean gpu) {
+        if(!source.getLevel().dimension().equals(Level.OVERWORLD)) {
+            source.sendFailure(Component.literal("Run this diagnostic in a disposable Overworld test world."));
+            return 0;
+        }
+        source.sendSuccess(()->Component.literal("MTFE engine conformance started. This synchronous diagnostic may temporarily stall the test world; see latest.log."),false);
+        for(String id:new String[]{"tectonic","lithostitched","c2me","roxy","voxy","voxyseedgen"}) {
+            String version=ModList.get().getModContainerById(id).map(c->c.getModInfo().getVersion().toString()).orElse("not listed by NeoForge");
+            LOGGER.info("MTFE_COMPAT_MOD {}={}",id,version);
+        }
+        // Roxy may load Voxy as a translated Fabric mod rather than a NeoForge container.
+        boolean resource=MTFE.class.getClassLoader().getResource("me/cortex/voxy/common/world/WorldEngine.class")!=null;
+        LOGGER.info("MTFE_COMPAT_VOXY_RESOURCE visible={} (presence hint only)",resource);
+        try {
+            com.timelapsedeon.mtfe.engine.RuntimeGraphProbe.run(source.getLevel(),gpu,false);
+            source.sendSuccess(()->Component.literal("MTFE engine conformance passed. Results in latest.log; no terrain replacement enabled."),false);
+            return 1;
+        } catch(RuntimeException | LinkageError e) {
+            LOGGER.error("MTFE_CLIENT_DIAGNOSTIC_FAILED",e);
+            source.sendFailure(Component.literal("MTFE conformance failed; see latest.log. Native world generation remains active."));
+            return 0;
+        }
+    }
+
     private void commands(RegisterCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("mtfe")
             .requires(source -> source.hasPermission(2))
+            .then(Commands.literal("enginecheck")
+                .then(Commands.literal("cpu").executes(c->engineCheck(c.getSource(),false)))
+                .then(Commands.literal("gpu").executes(c->engineCheck(c.getSource(),true))))
             .then(Commands.literal("report").executes(context -> {
                 String result = NoiseTiming.ENABLED ? NoiseTiming.report() : "Noise timing disabled. Launch with -Dmtfe.timing=true.";
                 context.getSource().sendSuccess(() -> Component.literal(result), false);
