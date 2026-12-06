@@ -68,6 +68,7 @@ def main():
     parser.add_argument("--c2me", action="store_true")
     parser.add_argument("--cache-ab", action="store_true")
     parser.add_argument("--cache-verify", action="store_true")
+    parser.add_argument("--engine-shadow", action="store_true")
     parser.add_argument("--accept-eula", action="store_true", required=True)
     args = parser.parse_args()
     mode = "c2me" if args.c2me else "tectonic"
@@ -95,7 +96,9 @@ def main():
         "level-seed=39172641\nlevel-name=probe-world\nview-distance=3\nsimulation-distance=3\n"
         "max-tick-time=-1\nserver-ip=127.0.0.1\nserver-port=25565\n"
         "enable-query=false\nenable-rcon=false\n")
-    if args.cache_verify:
+    if args.engine_shadow:
+        run_trial(work, mode, args.c2me, False, 0, True, engine=True)
+    elif args.cache_verify:
         reports = []
         for i, (enabled, shadow) in enumerate([(False, False), (True, False), (True, True), (False, False)], 1):
             world = work / "probe-world"
@@ -113,8 +116,12 @@ def main():
                    "shadow_hits": shadow["cache_hits"], "trials": reports}
         (work / "verification-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print("MTFE_VERIFY_SUMMARY " + json.dumps({k: v for k, v in summary.items() if k != "trials"}), flush=True)
-        if not stage_equal or not full_equal or shadow["mismatches"] or shadow["verified"] == 0 or shadow["verified"] != shadow["cache_hits"]:
-            raise RuntimeError("Verification gate failed; keep experimental cache disabled")
+        if not summary["baseline_stage_repeatable"] or not stage_equal or shadow["mismatches"] or shadow["verified"] == 0 or shadow["verified"] != shadow["cache_hits"]:
+            raise RuntimeError("Noise-stage/cache gate failed; keep experimental cache disabled")
+        if not summary["baseline_full_repeatable"]:
+            raise RuntimeError("Full terrain gate inconclusive: cache-disabled baselines differ; keep experimental cache disabled")
+        if not full_equal:
+            raise RuntimeError("Full terrain gate failed against repeatable baseline; keep experimental cache disabled")
     elif args.cache_ab:
         reports = []
         for i, enabled in enumerate([False, True, True, False], 1):
@@ -142,12 +149,12 @@ def main():
     else:
         run_trial(work, mode, args.c2me, False, 0, False)
 
-def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False):
+def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False, engine=False):
     argsfile = work / "libraries" / "net" / "neoforged" / "neoforge" / NEO / "unix_args.txt"
     cmd = ["java", "-Xms512m", "-Xmx3g", "-Dmtfe.timing=true", "-Dmtfe.audit=true",
            "-Dmtfe.headlessProbe=true", "-Dmtfe.noiseCache=" + str(enabled).lower(),
            "-Dmtfe.abTrial=" + str(ab).lower(), "-Dmtfe.validateStage=" + str(stage).lower(),
-           "-Dmtfe.verifyCache=" + str(shadow).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
+           "-Dmtfe.verifyCache=" + str(shadow).lower(), "-Dmtfe.engineShadow=" + str(engine).lower(), "@" + str(argsfile.relative_to(work)), "nogui"]
     logpath = work / ("console-" + str(trial) + ".log" if ab else "console.log")
     try:
         with logpath.open("w") as log:
@@ -176,12 +183,20 @@ def run_trial(work, mode, c2me, enabled, trial, ab, stage=False, shadow=False):
         raise RuntimeError("Incomplete noise-stage fingerprint")
     if not verify_marker or (verify_marker[1] == "true") != shadow:
         raise RuntimeError("Missing shadow verification evidence")
+    engine_report = None
+    if engine:
+        marker = re.search(r"MTFE_ENGINE_RESULT roots=(\d+) translatedRoots=(\d+) nodes=(\d+) translatedNodes=(\d+) errors=(\d+) verified=(\d+) mismatches=(\d+) hits=(\d+) evaluations=(\d+) leafCalls=(\d+)", content)
+        if not marker:
+            raise RuntimeError("Missing engine shadow evidence")
+        engine_report = dict(zip(("roots", "translated_roots", "nodes", "translated_nodes", "errors", "verified", "mismatches", "hits", "evaluations", "leaf_calls"), map(int, marker.groups())))
+        if engine_report["roots"] != 15 or not engine_report["verified"] or engine_report["errors"] or engine_report["mismatches"]:
+            raise RuntimeError("Engine shadow gate failed")
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
     report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
               "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
               "jfr": profile, "cache_enabled": enabled, "cache_hits": hits, "cache_misses": misses,
               "terrain_sha256": terrain[1], "stage_sha256": stage_marker[3] if stage_marker else None,
-              "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
+              "engine_shadow": engine_report, "shadow": shadow, "verified": int(verify_marker[2]), "mismatches": int(verify_marker[3]),
               "note": "Sequential generation; pilot trial, not a full benchmark."}
     (work / ("report-" + str(trial) + ".json" if ab else "report.json")).write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)

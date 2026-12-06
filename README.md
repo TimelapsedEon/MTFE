@@ -31,7 +31,9 @@ This is a profiled smoke test, not a throughput comparison or a terrain equivale
 
 ## Development
 
-See [benchmark plan](docs/BENCHMARK.md). Next: inspect sampled execution hotspots, measure exact density-call/cache behavior where warranted, and introduce measured, independently switchable transformations. No new compiler or worker pool.
+The independent engine is being developed on engine-v2; see [engine contract](docs/ENGINE.md). The initial reference evaluator is a read-only shadow diagnostic, not enabled in live generation. The earlier experimental cache remains disabled by default.
+
+See [benchmark plan](docs/BENCHMARK.md). Next: inspect sampled execution hotspots, measure exact density-call/cache behavior where warranted, and introduce measured, independently switchable transformations. The original diagnostic/cache path remains as a baseline; new engine work uses the separate engine contract.
 
 ## License
 

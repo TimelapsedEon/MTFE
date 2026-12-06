@@ -12,6 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [tectonic, c2me]
+        gate: [cache-verify, engine-shadow]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v5
@@ -24,15 +25,15 @@ jobs:
       - name: Run isolated production server
         run: |
           if [ "${{ matrix.mode }}" = c2me ]; then
-            python3 scripts/headless_probe.py --accept-eula --cache-verify --c2me
+            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }} --c2me
           else
-            python3 scripts/headless_probe.py --accept-eula --cache-verify
+            python3 scripts/headless_probe.py --accept-eula --${{ matrix.gate }}
           fi
       - name: Upload probe evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mtfe-probe-${{ matrix.mode }}-${{ github.sha }}
+          name: mtfe-probe-${{ matrix.mode }}-${{ matrix.gate }}-${{ github.sha }}
           path: |
             build/headless/*/report*.json
             build/headless/*/ab-summary.json

@@ -22,6 +22,7 @@ public final class HeadlessProbe {
             ServerLevel level = server.overworld();
             int registered = server.registryAccess().registryOrThrow(Registries.DENSITY_FUNCTION).size();
             MTFE.LOGGER.info("MTFE_HEADLESS_REGISTRY densityFunctions={}", registered);
+            if (Boolean.getBoolean("mtfe.engineShadow")) com.timelapsedeon.mtfe.engine.RuntimeGraphProbe.run(level);
             // Generate fixed, distant coordinates, separated from spawn generation.
             // Sequential requests are a compatibility smoke test, not a throughput benchmark.
             NoiseStageFingerprint.start();
