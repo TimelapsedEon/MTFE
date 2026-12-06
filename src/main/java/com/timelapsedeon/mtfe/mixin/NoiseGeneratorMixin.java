@@ -21,7 +21,11 @@ abstract class NoiseGeneratorMixin {
         if (NoiseTiming.ENABLED) {
             NoiseTiming.Sample sample = mtfe$sample.get();
             mtfe$sample.remove();
-            NoiseTiming.finish(sample);
+            if (NoiseTiming.TRACK_COORDINATES) {
+                NoiseTiming.finish(sample, this, cir.getReturnValue().getPos().toLong());
+            } else {
+                NoiseTiming.finish(sample);
+            }
         }
     }
 }

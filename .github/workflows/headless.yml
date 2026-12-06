@@ -35,6 +35,7 @@ jobs:
           name: mtfe-probe-${{ matrix.mode }}-${{ github.sha }}
           path: |
             build/headless/*/report.json
+            build/headless/*/mtfe-probe.jfr
             build/headless/*/console.log
             build/headless/*/install.log
             build/headless/*/logs/latest.log

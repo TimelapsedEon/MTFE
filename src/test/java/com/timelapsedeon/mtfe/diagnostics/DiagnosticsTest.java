@@ -26,6 +26,16 @@ class DiagnosticsTest {
         assertEquals(500500, counters.totalNanos());
         assertEquals(1000, counters.maxNanos());
     }
+    @Test void coordinateCountsSeparateGeneratorIdentityAndDetectRepeats() {
+        NoiseTiming.Counters counters = new NoiseTiming.Counters();
+        Object first = new String("same");
+        Object second = new String("same");
+        counters.recordChunk(first, 100L);
+        counters.recordChunk(first, 100L);
+        counters.recordChunk(second, 100L);
+        counters.recordChunk(first, 101L);
+        assertEquals("unique=3 repeat=1 maxPerCoordinate=2 overflow=0", counters.coordinateSummary());
+    }
     @Test void resetDoesNotCountOldInFlightSamples() {
         NoiseTiming.reset();
         NoiseTiming.Sample old = NoiseTiming.begin();

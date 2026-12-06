@@ -7,7 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
-import sys
+from collections import Counter
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -30,6 +30,37 @@ def download(url, target, sha512=None):
         shutil.copyfileobj(source, out)
     if sha512 and hashlib.sha512(target.read_bytes()).hexdigest() != sha512:
         raise RuntimeError(f"SHA-512 mismatch: {target.name}")
+
+def profile_summary(work):
+    raw = subprocess.check_output(
+        ["jfr", "print", "--json", "--events", "jdk.ExecutionSample",
+         "--stack-depth", "64", str(work / "mtfe-probe.jfr")],
+        text=True, timeout=90)
+    events = json.loads(raw)["recording"]["events"]
+    leaves, inclusive = Counter(), Counter()
+    worldgen_samples = 0
+    for event in events:
+        frames = (event["values"].get("stackTrace") or {}).get("frames") or []
+        methods = []
+        for frame in frames:
+            method = frame.get("method") or {}
+            owner = (method.get("type") or {}).get("name", "").replace("/", ".")
+            name = method.get("name", "")
+            if owner and name:
+                methods.append(owner + "." + name)
+        if not methods:
+            continue
+        if not any(any(marker in method for marker in (
+            "net.minecraft.world.level.levelgen.", "dev.worldgen.",
+            "com.ishland.c2me.", "net.minecraft.world.level.chunk."
+        )) for method in methods):
+            continue
+        worldgen_samples += 1
+        leaves[methods[0]] += 1
+        inclusive.update(set(methods))
+    return {"total_samples": len(events), "worldgen_samples": worldgen_samples,
+            "worldgen_leaf_top": leaves.most_common(15),
+            "worldgen_inclusive_top": inclusive.most_common(20)}
 
 def main():
     parser = argparse.ArgumentParser()
@@ -76,13 +107,21 @@ def main():
     if result.returncode or not marker or "MTFE_HEADLESS_ERROR" in content:
         raise RuntimeError("Headless probe did not finish successfully")
     chunks, wall, fills, total, mean, maximum = marker.groups()
+    coords = re.search(r"MTFE_HEADLESS_COORDS unique=(\d+) repeat=(\d+) maxPerCoordinate=(\d+) overflow=(\d+)", content)
+    if not coords:
+        raise RuntimeError("Coordinate probe did not report")
+    unique, repeated, max_per, overflow = map(int, coords.groups())
+    profile = profile_summary(work)
     census = [line for line in content.splitlines() if "MTFE density resource census:" in line or "MTFE repeated textual reference:" in line or "MTFE_HEADLESS_REGISTRY" in line]
     report = {"mode": mode, "neoforge": NEO, "seed": 39172641, "requested_chunks": int(chunks), "elapsed_ms": float(wall), "completed_noise_fills": int(fills), "summed_noise_ms": float(total), "mean_noise_ms": float(mean), "max_noise_ms": float(maximum), "census": census,
-              "note": "Single sequential smoke probe; not a controlled speed comparison."}
+              "unique_generator_coordinates": unique, "repeated_fills": repeated, "max_fills_per_coordinate": max_per, "coordinate_overflow": overflow,
+              "jfr": profile, "note": "Single sequential profiled smoke probe; not a controlled speed comparison. JFR sample counts are not call counts."}
     (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("MTFE_PROBE_REPORT " + json.dumps(report), flush=True)
-    if int(chunks) != 16 or (not args.c2me and int(fills) == 0):
-        raise RuntimeError("Expected 16 completed chunk requests and nonzero vanilla-path noise timing")
+    if int(chunks) != 64 or int(fills) == 0:
+        raise RuntimeError("Expected 64 completed chunk requests and nonzero noise timing")
+    if overflow or unique + repeated != int(fills) or profile["total_samples"] == 0:
+        raise RuntimeError("Incomplete coordinate or sampling evidence")
 
 if __name__ == "__main__":
     main()
